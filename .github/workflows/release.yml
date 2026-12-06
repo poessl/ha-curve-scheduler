@@ -1,8 +1,8 @@
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags: ['v[0-9]*.[0-9]*.[0-9]*']
 
 permissions:
   contents: write
@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7.1.0
         with:
           node-version: 24
@@ -24,6 +26,9 @@ jobs:
           npm ci
           npm test
           npm run build
+      - name: Validate release tag
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
       - name: Set version from tag
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -32,7 +37,16 @@ jobs:
       - name: Create zip
         working-directory: custom_components/curve_scheduler
         run: zip -r ../../curve_scheduler.zip . -x "__pycache__/*" "*/__pycache__/*"
-      - name: Attach to release
+      - name: Generate release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: --latest --use-branch-tags --strip header --output release-notes.md
+      - name: Publish release
         uses: softprops/action-gh-release@v3.0.4
         with:
           files: curve_scheduler.zip
+          body_path: release-notes.md
+          name: Curve Scheduler ${{ github.ref_name }}
+          fail_on_unmatched_files: true

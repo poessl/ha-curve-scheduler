@@ -731,7 +731,13 @@ to use a different local server.
 
 ### Releases
 
-Publishing a GitHub release tests and builds the card, sets `manifest.json`'s
+Install git-cliff with `brew install git-cliff`, then run `scripts/changelog` to
+regenerate `CHANGELOG.md` from conventional commits and version tags.
+Run `scripts/changelog --tag v0.2.6` to preview a release before creating its tag.
+
+Pushing a stable version tag such as `v0.2.6` automatically creates a GitHub release
+with git-cliff release notes and the HACS package. The workflow tests and builds
+the card, sets `manifest.json`'s
 version from the tag (without a leading `v`), and attaches `curve_scheduler.zip`
 for HACS. Other checks run in the [CI](.github/workflows/ci.yml) and
 [validation](.github/workflows/validate.yml) workflows.
