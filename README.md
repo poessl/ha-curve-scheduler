@@ -193,10 +193,9 @@ curve to a sensor or month axis.
 
 ### Activations
 
-<img src="docs/images/editor-activations-en.webp" width="760" alt="Ordered activations with weekday summaries and target plans">
-
-Add an activation entry and choose its target plan. Use **Day of the week** or
-**Holiday calendar** directly, or choose **Custom condition** and a condition type:
+Add an activation, choose its target plan, and add one or more conditions.
+All top-level conditions must match. Conditions start collapsed. Expand a
+condition to change its type or settings.
 
 - **Day of the week:** select the days on which the entry applies.
 - **Holiday calendar:** choose a calendar or Workday binary sensor. Any calendar
@@ -215,26 +214,52 @@ Add an activation entry and choose its target plan. Use **Day of the week** or
   updates, so a plan change can be delayed by up to one output tick.
 - Choose **AND**, **OR** or **NOT** as the condition type to combine rules. Groups
   can contain all the types above, including nested groups. NOT matches when
-  none of its children match. Entity changes update plan selection automatically.
+  none of its children match. Changes to directly referenced entities update plan
+  selection automatically. Template conditions are checked on output updates.
 
-For example, choose **Custom condition → AND**, add **Month of year** with
+For example, add **Month of year** with
 November, December, January and February, then **Time of day** from 22:00 to
 06:00. Assign your night plan to that entry and choose a fallback plan for other
-times. This selects a plan; it does not change the curve’s X-axis.
+times.
+
+Use **Edit conditions as YAML** for the activation’s entire condition list, or
+expand a condition and use **Edit as YAML** for its individual mapping. Use
+Home Assistant’s condition syntax along with the scheduler’s date conditions.
+For example, this list requires both a weekday and an entity state.
+
+```yaml
+- condition: curve_scheduler_weekday
+  days: [mon, tue, wed, thu, fri]
+- condition: state
+  entity_id: input_boolean.someone_home
+  state: "on"
+```
+
+For **Month of year**, use `condition: curve_scheduler_month` and a list of
+`months` numbered 1–12. For **Holiday calendar**, use
+`condition: curve_scheduler_holiday` and the entity ID in `source`.
+**Apply YAML** updates the draft, and **Save** validates and stores the schedule.
 
 Previews include unsaved changes. Weekday, month, and holiday conditions use the
-date being previewed; entity and time conditions use current states and HA’s
-current local clock. Previews do not predict entity changes or simulate plan
-switches within a day.
+date being previewed. Entity and time conditions use current states and Home
+Assistant’s local clock. Previews show the matching plan without simulating
+delays or intra-day switches.
 
-Separate activation entries are alternatives;
-combine entity and weekday conditions in one AND group when both must match.
 Missing entities or attributes do not satisfy a leaf condition. Logical groups
 still follow AND/OR/NOT semantics: a NOT around a false condition can match.
 
 The **first matching entry wins**. Reorder entries using ↑/↓ or drag and drop.
 If nothing matches, the plan selected under **Fallback plan** applies. The month
 overview shows the resulting plans, with holidays (★) and date exceptions (✈).
+
+Set **Delay (seconds)** to wait before switching to the first matching entry’s
+target plan. Zero switches immediately. While waiting, the current plan stays
+active. At the end of the delay, the scheduler checks the rules again and switches
+only if that entry still wins. The wait is canceled if it stops matching, another
+entry takes priority, or a date exception or manual override takes over.
+
+To reorder the plans themselves, drag their badges in **Plans** or select a
+plan and use the ←/→ buttons beside the badges.
 
 > **Workday sensor:** the Workday integration also reports weekends as
 > "not a workday". If Saturday and Sunday should use their own plans from the
@@ -459,6 +484,7 @@ A plan can change during a day, for example when a time condition starts matchin
 - Every **output tick**, measured from integration startup.
 - Immediately after startup, **Save**, mode changes, holiday/activation source
   changes, enabling the curve, or **Apply now**.
+- When a delayed activation still matches at the end of its wait.
 - On sensor-input changes, subject to the write threshold.
 
 Choose an **Output tick** value and **Time unit** under **Curve settings → Configure**.

@@ -7,12 +7,14 @@
 
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from "lit";
 import { anchorControls, detachDeletedAnchors } from "./anchor-editor";
+import { parseConditionYaml, stringifyConditionYaml } from "./condition-yaml";
 import { repeat } from "lit/directives/repeat.js";
 import { fetchHolidays, saveSchedule, type HomeAssistant } from "./api";
 import { formatNumber, formatValue, parseNumber } from "./format";
 import { isTranslationKey, translator, type Translate, type TranslationKey } from "./i18n";
 import { clamp, formatTime, parseTime, roundToStep } from "./interpolation";
 import {
+  MAX_ACTIVATION_DELAY,
   MAX_NOTE_LENGTH,
   MAX_NAME_LENGTH,
   MAX_POINTS,
@@ -20,13 +22,16 @@ import {
   PROFILE_COLORS,
   TIME_GRID_MINUTES,
   WEEKDAYS,
+  activationConditions,
   addDays,
   clone,
   insertPoint,
+  isCalendarCondition,
   isoDate,
   newProfileId,
   nextColor,
   parseIsoDate,
+  profileIds,
   profileUsages,
   resolveDay,
   suggestFreeTime,
@@ -37,11 +42,24 @@ import {
   type SchedulePoint,
   type ValidationIssue,
   type Activation,
+  type Condition,
 } from "./model";
 import { sharedStyles } from "./styles";
 import "./curve";
 import "./numeric-editor";
 import type { CurveNoticeDetail, PointsChangedDetail } from "./curve";
+
+type YamlEdit = {
+  source: string;
+  list: boolean;
+  apply: (conditions: Condition[]) => void;
+};
+
+function moveItem<T>(items: T[], from: number, to: number): void {
+  items.splice(to, 0, items.splice(from, 1)[0]);
+}
+
+const newCondition = (): Condition => ({ condition: "state", entity_id: "", state: "" });
 
 type Tab = "profiles" | "week" | "exceptions";
 type Message = { kind: "success" | "error" | "warning" | "info"; text: string };
@@ -73,6 +91,10 @@ export class CurveSchedulerEditor extends LitElement {
     _holidays: { state: true },
     dragActivation: { state: true },
     dragTarget: { state: true },
+    dragPlan: { state: true },
+    planDrop: { state: true },
+    yamlEdit: { state: true },
+    yamlError: { state: true },
   };
 
   declare hass: HomeAssistant;
@@ -96,6 +118,10 @@ export class CurveSchedulerEditor extends LitElement {
 
   private _calendar: Record<string, { profile_id: string; reason: string }> | null = null;
   private calendarRequest = 0;
+  private dragPlan: string | null = null;
+  private planDrop = 0;
+  private yamlEdit: YamlEdit | null = null;
+  private yamlError = "";
   private t: Translate = translator("en");
   private messageTimer?: ReturnType<typeof setTimeout>;
 
@@ -197,7 +223,12 @@ export class CurveSchedulerEditor extends LitElement {
 
   private resetTo(data: InstanceData): void {
     this._base = clone(data.schedule);
-    this._draft = clone(data.schedule);
+    this._base.activations = this._base.activations?.map(entry => ({
+      profile: entry.profile,
+      ...(entry.delay ? { delay: entry.delay } : {}),
+      conditions: activationConditions(entry),
+    }));
+    this._draft = clone(this._base);
     this._baseRevision = data.revision;
     this._undo = [];
     this._redo = [];
@@ -226,6 +257,12 @@ export class CurveSchedulerEditor extends LitElement {
   private change(mutate: (draft: Schedule) => void): void {
     const next = clone(this._draft);
     mutate(next);
+    if (next.profile_order) {
+      next.profile_order = [
+        ...next.profile_order.filter(id => Object.hasOwn(next.profiles, id)),
+        ...Object.keys(next.profiles).filter(id => !next.profile_order!.includes(id)),
+      ];
+    }
     if (JSON.stringify(next) === JSON.stringify(this._draft)) {
       return;
     }
@@ -650,8 +687,7 @@ export class CurveSchedulerEditor extends LitElement {
     if (from === to || to < 0 || to >= (this._draft.activations?.length ?? 0)) return;
     const before = this.activationRects();
     this.change(draft => {
-      const entries = draft.activations!;
-      entries.splice(to, 0, entries.splice(from, 1)[0]);
+      moveItem(draft.activations!, from, to);
     });
     void this.animateActivations(before, index => index === from ? to
       : from < to && index > from && index <= to ? index - 1
@@ -679,7 +715,7 @@ export class CurveSchedulerEditor extends LitElement {
     this.dragTarget = null;
     if (drop && to !== null && from !== to) {
       // Preview already shows the final positions; commit one undo step on drop.
-      this.change(draft => { draft.activations!.splice(to, 0, draft.activations!.splice(from, 1)[0]); });
+      this.change(draft => { moveItem(draft.activations!, from, to); });
       void this.animateActivations(before, index => index === from ? to
         : from < to && index > from && index <= to ? index - 1
         : from > to && index >= to && index < from ? index + 1 : index);
@@ -687,7 +723,15 @@ export class CurveSchedulerEditor extends LitElement {
   }
 
   private updateActivation(index: number, fields: Partial<Activation>): void {
-    this.change(draft => { Object.assign(draft.activations![index], fields); });
+    this.change(draft => {
+      const entry = draft.activations![index];
+      draft.activations![index] = {
+        profile: entry.profile,
+        delay: entry.delay ?? 0,
+        conditions: activationConditions(entry),
+        ...fields,
+      };
+    });
   }
 
   private today(): string {
@@ -736,7 +780,8 @@ export class CurveSchedulerEditor extends LitElement {
     if (!this.hass) return;
     const date = parseIsoDate(month);
     const end = isoDate(new Date(date.getFullYear(), date.getMonth() + 1, 0, 12));
-    const sources = new Set((this._draft.activations ?? []).filter(a => a.type === "holiday").map(a => a.source).filter((s): s is string => !!s));
+    const sources = new Set((this._draft.activations ?? []).flatMap(activationConditions)
+      .flatMap(node => node.condition === "curve_scheduler_holiday" && typeof node.source === "string" && node.source ? [node.source] : []));
     for (const source of sources) {
       const key = `${month}/${source}`;
       if (this._holidays[key]) continue;
@@ -756,9 +801,9 @@ export class CurveSchedulerEditor extends LitElement {
   // Rendering
 
   private profileOptions(selected: string): TemplateResult[] {
-    return Object.entries(this._draft.profiles).map(
-      ([id, profile]) =>
-        html`<option value=${id} ?selected=${id === selected}>${profile.name}</option>`,
+    return profileIds(this._draft).map(
+      id =>
+        html`<option value=${id} ?selected=${id === selected}>${this._draft.profiles[id].name}</option>`,
     );
   }
 
@@ -783,28 +828,84 @@ export class CurveSchedulerEditor extends LitElement {
     </div>`;
   }
 
+  private movePlan(id: string, to: number): void {
+    const order = [...profileIds(this._draft)];
+    const from = order.indexOf(id);
+    if (from < 0 || from === to || to < 0 || to >= order.length) return;
+    this.change(draft => {
+      // Preserve the implicit fallback of schedules saved before it was explicit.
+      draft.fallback_profile ??= Object.keys(draft.profiles)[0];
+      moveItem(order, from, to);
+      draft.profile_order = order;
+    });
+  }
+
+  private finishPlanDrag(drop: boolean): void {
+    clearTimeout(this.dragStartTimer);
+    const id = this.dragPlan;
+    this.dragPlan = null;
+    if (drop && id !== null) this.movePlan(id, this.planDrop);
+  }
+
   private renderProfileChips() {
-    return html`<div class="chips" role="tablist">
-      ${Object.entries(this._draft.profiles).map(
-        ([id, profile]) =>
-          html`<button
-            class="chip ${id === this._profileId ? "active" : ""}"
+    const ids = profileIds(this._draft);
+    const preview = [...ids];
+    if (this.dragPlan !== null) moveItem(preview, ids.indexOf(this.dragPlan), this.planDrop);
+    const selected = ids.indexOf(this._profileId);
+    return html`<div class="plan-row">
+      <div class="chips" role="tablist"
+        @dragover=${(event: DragEvent) => { if (this.dragPlan !== null) event.preventDefault(); }}
+        @drop=${(event: DragEvent) => {
+          if (this.dragPlan === null) return;
+          event.preventDefault();
+          this.finishPlanDrag(true);
+        }}>
+        ${repeat(ids, id => id, id => {
+          const profile = this._draft.profiles[id];
+          const position = preview.indexOf(id);
+          return html`<button
+            class="chip ${id === this._profileId ? "active" : ""} ${id === this.dragPlan ? "drag-preview" : ""}"
             role="tab"
             aria-selected=${id === this._profileId}
-            style="--chip-color: ${profile.color}"
+            style=${`--chip-color: ${profile.color}; order: ${position}`}
+            draggable=${ids.length > 1 ? "true" : "false"}
             @click=${() => this.selectProfile(id)}
+            @dragstart=${(event: DragEvent) => {
+              clearTimeout(this.dragStartTimer);
+              this.dragStartTimer = setTimeout(() => {
+                this.planDrop = ids.indexOf(id);
+                this.dragPlan = id;
+              }, 0);
+              if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", id);
+              }
+            }}
+            @dragover=${(event: DragEvent) => {
+              if (this.dragPlan === null || id === this.dragPlan) return;
+              event.preventDefault();
+              if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+              const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+              const after = this.dir === "rtl" ? event.clientX < rect.left + rect.width / 2
+                : event.clientX > rect.left + rect.width / 2;
+              this.planDrop = position - Number(this.planDrop < position) + Number(after);
+            }}
+            @dragend=${() => this.finishPlanDrag(false)}
           >
-            <span class="swatch" style="background: ${profile.color}"></span>${profile.name ||
-            "…"}
-          </button>`,
-      )}
-      <button
-        class="chip add"
-        ?disabled=${Object.keys(this._draft.profiles).length >= MAX_PROFILES}
-        @click=${() => this.addProfile()}
-      >
-        + ${this.t("profiles.add")}
-      </button>
+            <span class="swatch" style="background: ${profile.color}"></span>${profile.name || "…"}
+          </button>`;
+        })}
+        <button class="chip add" style=${`order: ${ids.length}`}
+          ?disabled=${ids.length >= MAX_PROFILES} @click=${() => this.addProfile()}>
+          + ${this.t("profiles.add")}
+        </button>
+      </div>
+      <div class="plan-order row">
+        <button aria-label=${this.text("Move plan left", "Plan nach links")}
+          ?disabled=${selected <= 0} @click=${() => this.movePlan(this._profileId, selected - 1)}>←</button>
+        <button aria-label=${this.text("Move plan right", "Plan nach rechts")}
+          ?disabled=${selected < 0 || selected === ids.length - 1} @click=${() => this.movePlan(this._profileId, selected + 1)}>→</button>
+      </div>
     </div>`;
   }
 
@@ -1075,16 +1176,20 @@ export class CurveSchedulerEditor extends LitElement {
         : nothing}`;
   }
 
+  private text(en: string, de: string): string {
+    return this.language.startsWith("de") ? de : en;
+  }
+
   private renderWeekTab() {
     const entries = this._draft.activations ?? [];
     const order = entries.map((entry, index) => ({ entry, index }));
     if (this.dragActivation !== null && this.dragTarget !== null) {
-      order.splice(this.dragTarget, 0, order.splice(this.dragActivation, 1)[0]);
+      moveItem(order, this.dragActivation, this.dragTarget);
     }
     const text = (en: string, de: string) => this.language.startsWith("de") ? de : en;
     return html`<h3>${this.t("editor.tab.week")}</h3>
-      ${(this._draft.activations ?? []).some(a => a.type === "condition") ? html`<p class="muted">${text("Entity conditions use live states. Calendar predictions use current entity states; future entity states cannot be predicted.", "Entitätsbedingungen verwenden aktuelle Zustände. Die Kalendervorschau verwendet aktuelle Entitätszustände; zukünftige Zustände sind nicht vorhersagbar.")}</p>` : nothing}
-      <p class="muted">${text("Entries are alternatives: the first matching entry wins. To require an entity value AND weekdays, combine them inside one AND group. If no entry matches, the selected fallback plan is used. Exceptions override activations.", "Einträge sind Alternativen: Der erste passende Eintrag gilt. Entitätswert UND Wochentage in einer UND-Gruppe kombinieren. Ohne Treffer gilt der ausgewählte Rückfallplan. Ausnahmen haben Vorrang.")}</p>
+      ${(this._draft.activations ?? []).some(a => activationConditions(a).some(node => !isCalendarCondition(node))) ? html`<p class="muted">${text("Entity conditions use live states. Calendar predictions use current entity states; future entity states cannot be predicted.", "Entitätsbedingungen verwenden aktuelle Zustände. Die Kalendervorschau verwendet aktuelle Entitätszustände; zukünftige Zustände sind nicht vorhersagbar.")}</p>` : nothing}
+      <p class="muted">${text("All conditions in an entry must match. The first matching entry wins. Exceptions take priority, and the fallback plan applies when no entry matches.", "Alle Bedingungen eines Eintrags müssen zutreffen. Der erste passende Eintrag gilt. Ausnahmen haben Vorrang. Ohne Treffer gilt der Rückfallplan.")}</p>
       <label class="field">${text("Fallback plan", "Rückfallplan")}
         <select class="fallback-plan" .value=${this._draft.fallback_profile ?? Object.keys(this._draft.profiles)[0]}
           @change=${(e: Event) => this.change(draft => { draft.fallback_profile = (e.target as HTMLSelectElement).value; })}>
@@ -1115,38 +1220,25 @@ export class CurveSchedulerEditor extends LitElement {
         }}
         @dragend=${() => this.finishActivationDrag(false)}>
         <div class="row">
-          <label class="field grow">${text("Condition", "Bedingung")}
-            <select .value=${entry.type} @change=${(e: Event) => this.updateActivation(index, { type: (e.target as HTMLSelectElement).value as Activation["type"], days: ["mon"], source: "", condition: { condition: "state", entity_id: "", state: "" } })}>
-              <option value="weekday">${text("Day of the week", "Wochentag")}</option>
-              <option value="holiday">${text("Holiday calendar", "Feiertagskalender")}</option>
-              <option value="condition">${text("Custom condition", "Benutzerdefinierte Bedingung")}</option>
-            </select>
+          <label class="field grow">${text("Delay (seconds)", "Verzögerung (Sekunden)")}
+            <input type="number" min="0" max=${MAX_ACTIVATION_DELAY} step="1" .value=${String(entry.delay ?? 0)}
+              @change=${(e: Event) => {
+                const input = e.target as HTMLInputElement;
+                this.updateActivation(index, { delay: input.value === "" && !input.validity.badInput ? 0 : input.valueAsNumber });
+              }}>
           </label>
           <label class="field grow">${text("Target plan", "Zielplan")}
-            <select @change=${(e: Event) => this.updateActivation(index, { profile: (e.target as HTMLSelectElement).value })}>${this.profileOptions(entry.profile)}</select>
+            <select class="activation-plan" @change=${(e: Event) => this.updateActivation(index, { profile: (e.target as HTMLSelectElement).value })}>${this.profileOptions(entry.profile)}</select>
           </label>
         </div>
-        ${entry.type === "weekday" ? html`<div class="field weekday-field">
-          <span id=${`weekday-label-${index}`}>${text("Days of the week", "Wochentage")}</span>
-          <details class="weekday-select">
-            <summary aria-labelledby=${`weekday-label-${index} weekday-summary-${index}`}>
-              <span id=${`weekday-summary-${index}`}>${WEEKDAYS.filter(day => (entry.days ?? [entry.day]).includes(day)).map(day => this.t(`week.day.${day}` as TranslationKey)).join(", ") || text("Select weekdays", "Wochentage auswählen")}</span>
-            </summary>
-            <div class="weekday-options" role="group" aria-labelledby=${`weekday-label-${index}`}>
-              ${WEEKDAYS.map(day => html`<label class="check">
-                <input type="checkbox" .checked=${(entry.days ?? [entry.day]).includes(day)}
-                  @change=${(e: Event) => {
-                    const selected = new Set(entry.days ?? (entry.day ? [entry.day] : []));
-                    if ((e.target as HTMLInputElement).checked) selected.add(day); else selected.delete(day);
-                    this.updateActivation(index, { days: WEEKDAYS.filter(day => selected.has(day)) });
-                  }}>${this.t(`week.day.${day}` as TranslationKey)}
-              </label>`)}
-            </div>
-          </details>
-        </div>` : entry.type === "condition" ? this.renderEntityCondition(index, entry) : html`<label class="field">${text("Calendar or Workday binary sensor (off = day off)", "Kalender oder Workday-Binärsensor (aus = freier Tag)")}
-            <ha-entity-picker .hass=${this.hass} .value=${entry.source ?? ""} .includeDomains=${["calendar", "binary_sensor"]} allow-custom-entity
-              @value-changed=${(e: CustomEvent) => this.updateActivation(index, { source: e.detail.value ?? "" })}></ha-entity-picker>
-          </label>`}
+        <div class="condition-fields" @dragstart=${(e: DragEvent) => e.stopPropagation()}>
+          <div class="row">
+            <strong>${text("Conditions", "Bedingungen")}</strong>
+            <button @click=${() => this.openConditionYaml(activationConditions(entry), true,
+              conditions => this.updateActivation(index, { conditions }))}>${text("Edit conditions as YAML", "Bedingungen als YAML bearbeiten")}</button>
+          </div>
+          ${this.renderConditionList(activationConditions(entry), conditions => this.updateActivation(index, { conditions }))}
+        </div>
         <div class="row">
           <button aria-label=${text("Move activation up", "Aktivierung nach oben")} ?disabled=${index === 0} @click=${() => this.moveActivation(index, index - 1)}>↑</button>
           <button aria-label=${text("Move activation down", "Aktivierung nach unten")} ?disabled=${index === entries.length - 1} @click=${() => this.moveActivation(index, index + 1)}>↓</button>
@@ -1155,22 +1247,65 @@ export class CurveSchedulerEditor extends LitElement {
       </div>`; })}
       ${this.renderActivationDropZone(entries.length)}
       </div>
-      <button ?disabled=${entries.length >= 200} @click=${() => this.change(draft => { (draft.activations ??= []).push({ type: "weekday", days: ["mon"], profile: Object.keys(draft.profiles)[0] }); })}>${text("Add activation", "Aktivierung hinzufügen")}</button>${this.renderMonth()}`;
+      <button ?disabled=${entries.length >= 200} @click=${() => this.change(draft => { (draft.activations ??= []).push({ conditions: [newCondition()], profile: profileIds(draft)[0] }); })}>${text("Add activation", "Aktivierung hinzufügen")}</button>${this.renderMonth()}`;
   }
 
-  private renderEntityCondition(index: number, entry: Activation): TemplateResult {
-    return this.renderConditionNode(entry.condition ?? { condition: "state", entity_id: "", state: "" },
-      condition => this.updateActivation(index, { condition }));
+  private get conditionLabels(): Record<string, string> {
+    return {
+      state: this.text("Entity state (exact text)", "Entitätszustand (exakter Text)"),
+      numeric_state: this.text("Numeric value", "Numerischer Wert"),
+      curve_scheduler_month: this.text("Month of year", "Monat"),
+      time: this.text("Time of day", "Tageszeit"),
+      curve_scheduler_weekday: this.text("Day of the week", "Wochentag"),
+      curve_scheduler_holiday: this.text("Holiday calendar", "Feiertagskalender"),
+      and: "AND",
+      or: "OR",
+      not: "NOT",
+    };
   }
 
-  private renderConditionNode(condition: Record<string, unknown>, replace: (value: Record<string, unknown>) => void): TemplateResult {
-    const text = (en: string, de: string) => this.language.startsWith("de") ? de : en;
-    const update = (fields: Record<string, unknown>) => replace({ ...condition, ...fields });
-    const kind = String(condition.condition ?? "state");
+  private renderConditionList(conditions: Condition[], replace: (value: Condition[]) => void): TemplateResult {
+    const labels = this.conditionLabels;
+    return html`
+      ${conditions.map((node, i) => {
+        const kind = String(node.condition);
+        const description = node.alias ?? node.entity_id ?? node.source;
+        const summary = kind === "curve_scheduler_weekday" && Array.isArray(node.days)
+          ? WEEKDAYS.filter(day => (node.days as unknown[]).includes(day)).map(day => this.t(`week.day.${day}` as TranslationKey)).join(", ")
+          : description;
+        const replaceNode = (edited: Condition) => replace(conditions.map((other, j) => i === j ? edited : other));
+        return html`<details class="condition-child">
+          <summary>${labels[kind] ?? kind}${typeof summary === "string" && summary ? ` · ${summary}` : ""}</summary>
+          <div class="condition-fields">
+            ${this.renderConditionNode(node, replaceNode)}
+            <div class="row">
+              <button @click=${() => this.openConditionYaml([node], false, ([value]) => replaceNode(value))}>
+                ${this.text("Edit as YAML", "Als YAML bearbeiten")}
+              </button>
+              <button @click=${() => replace(conditions.filter((_, j) => i !== j))}>
+                ${this.text("Remove condition", "Bedingung entfernen")}
+              </button>
+            </div>
+          </div>
+        </details>`;
+      })}
+      <div><button @click=${() => replace([...conditions, newCondition()])}>${this.text("Add condition", "Bedingung hinzufügen")}</button></div>`;
+  }
+
+  private renderConditionNode(condition: Condition, replace: (value: Condition) => void): TemplateResult {
+    const text = this.text.bind(this);
+    const update = (fields: Condition) => replace({ ...condition, ...fields });
+    const kind = String(condition.condition);
+    const labels = this.conditionLabels;
+    if (!Object.hasOwn(labels, kind)
+      || (kind === "curve_scheduler_weekday" && condition.days !== undefined && !Array.isArray(condition.days))
+      || (kind === "curve_scheduler_month" && condition.months !== undefined && !Array.isArray(condition.months))
+      || ((kind === "state" || kind === "numeric_state") && typeof condition.entity_id !== "string")
+      || (kind === "state" && typeof condition.state === "object")) return html`<p class="muted">${text("Edit this condition in YAML.", "Diese Bedingung lässt sich in YAML bearbeiten.")}</p>`;
     const selector = html`<label class="field">${text("Condition type", "Bedingungstyp")}
-      <select aria-label=${text("Condition type", "Bedingungstyp")} .value=${kind} @change=${(e: Event) => {
+      <select class="condition-type" .value=${kind} @change=${(e: Event) => {
         const type = (e.target as HTMLSelectElement).value;
-        replace(type === "state" ? { condition: type, entity_id: "", state: "" }
+        replace(type === "state" ? newCondition()
           : type === "numeric_state" ? { condition: type, entity_id: condition.entity_id ?? "", above: 0 }
           : type === "curve_scheduler_month" ? { condition: type, months: [1] }
           : type === "time" ? { condition: type, after: "08:00:00", before: "18:00:00" }
@@ -1178,20 +1313,14 @@ export class CurveSchedulerEditor extends LitElement {
           : type === "curve_scheduler_holiday" ? { condition: type, source: "" }
           : { condition: type, conditions: ["and", "or", "not"].includes(kind) ? condition.conditions : [condition] });
       }}>
-        <option value="state">${text("Entity state (exact text)", "Entitätszustand (exakter Text)")}</option>
-        <option value="numeric_state">${text("Numeric value", "Numerischer Wert")}</option>
-        <option value="curve_scheduler_month">${text("Month of year", "Monat im Jahr")}</option>
-        <option value="time">${text("Time of day", "Tageszeit")}</option>
-        <option value="curve_scheduler_weekday">${text("Weekday", "Wochentag")}</option>
-        <option value="curve_scheduler_holiday">${text("Holiday", "Feiertag")}</option>
-        <option value="and">AND</option><option value="or">OR</option><option value="not">NOT</option>
-      </select></label>`;
+        ${Object.entries(labels).map(([type, label]) => html`<option value=${type} ?selected=${kind === type}>${label}</option>`)}
+      </select>
+    </label>`;
     if (["and", "or", "not"].includes(kind)) {
-      const children = (condition.conditions ?? []) as Record<string, unknown>[];
-      return html`<fieldset class="condition-group"><legend>${text(kind === "and" ? "All conditions must match" : kind === "or" ? "At least one condition must match" : "None of these conditions may match", kind === "and" ? "Alle Bedingungen müssen zutreffen" : kind === "or" ? "Mindestens eine Bedingung muss zutreffen" : "Keine dieser Bedingungen darf zutreffen")}</legend>${selector}${children.map((child, i) => html`<fieldset class="condition-child">
-        ${this.renderConditionNode(child, value => update({ conditions: children.map((c, n) => n === i ? value : c) }))}
-        <button @click=${() => update({ conditions: children.filter((_, n) => n !== i) })}>${text("Remove condition", "Bedingung entfernen")}</button>
-      </fieldset>`)}<button @click=${() => update({ conditions: [...children, { condition: "state", entity_id: "", state: "" }] })}>${text("Add condition", "Bedingung hinzufügen")}</button></fieldset>`;
+      const children = Array.isArray(condition.conditions) ? condition.conditions as Condition[] : [];
+      return html`<div class="condition-group condition-fields">${selector}
+        ${this.renderConditionList(children, conditions => update({ conditions }))}
+      </div>`;
     }
     if (kind === "curve_scheduler_month") return html`<div class="condition-fields">${selector}<div class="row">${Array.from({length: 12}, (_, i) => i + 1).map(month => html`<label class="check"><input type="checkbox" .checked=${((condition.months ?? []) as number[]).includes(month)} @change=${(e: Event) => {
       const months = new Set((condition.months ?? []) as number[]);
@@ -1202,11 +1331,11 @@ export class CurveSchedulerEditor extends LitElement {
       const next = { ...condition }; const value = (e.target as HTMLInputElement).value;
       if (value) next[bound] = value; else delete next[bound]; replace(next);
     }}></label>`)}</div><p class="muted">${text("Home Assistant local time. Overnight ranges are supported; evaluated at each output update.", "Lokale Home-Assistant-Zeit. Zeiträume über Mitternacht sind möglich; Auswertung bei jeder Ausgangsaktualisierung.")}</p></div>`;
-    if (kind === "curve_scheduler_weekday") return html`${selector}<div class="row">${WEEKDAYS.map(day => html`<label class="check"><input type="checkbox" .checked=${((condition.days ?? []) as string[]).includes(day)} @change=${(e: Event) => {
+    if (kind === "curve_scheduler_weekday") return html`<div class="condition-fields">${selector}<div class="row">${WEEKDAYS.map(day => html`<label class="check"><input type="checkbox" .checked=${((condition.days ?? []) as string[]).includes(day)} @change=${(e: Event) => {
       const days = new Set((condition.days ?? []) as string[]);
       if ((e.target as HTMLInputElement).checked) days.add(day); else days.delete(day);
       update({ days: WEEKDAYS.filter(d => days.has(d)) });
-    }}>${this.t(`week.day.${day}` as TranslationKey)}</label>`)}</div>`;
+    }}>${this.t(`week.day.${day}` as TranslationKey)}</label>`)}</div></div>`;
     if (kind === "curve_scheduler_holiday") return html`${selector}<ha-entity-picker .hass=${this.hass} .value=${condition.source ?? ""} .includeDomains=${["calendar", "binary_sensor"]} @value-changed=${(e: CustomEvent) => update({ source: e.detail.value ?? "" })}></ha-entity-picker>`;
     if (kind === "numeric_state") return html`<div class="condition-fields">${selector}
       <label class="field">${text("Entity", "Entität")}<ha-entity-picker .hass=${this.hass} .value=${condition.entity_id ?? ""} @value-changed=${(e: CustomEvent) => update({ entity_id: e.detail.value ?? "" })}></ha-entity-picker></label>
@@ -1247,6 +1376,54 @@ export class CurveSchedulerEditor extends LitElement {
         }}>
       </label>
     </div>`;
+  }
+
+  private async openConditionYaml(conditions: Condition[], list: boolean, apply: YamlEdit["apply"]): Promise<void> {
+    this.yamlEdit = { source: stringifyConditionYaml(conditions, list), list, apply };
+    this.yamlError = "";
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLDialogElement>(".condition-yaml")?.showModal();
+  }
+
+  private applyConditionYaml(): void {
+    const edit = this.yamlEdit!;
+    let conditions: Condition[] | null;
+    try {
+      conditions = parseConditionYaml(edit.source, edit.list);
+    } catch (error) {
+      this.yamlError = String(error);
+      return;
+    }
+    if (conditions === null) {
+      this.yamlError = edit.list
+        ? this.text("Enter a YAML list of conditions.", "Eine YAML-Liste mit Bedingungen eingeben.")
+        : this.text("Enter a YAML mapping with a condition type.", "Eine YAML-Zuordnung mit Bedingungstyp eingeben.");
+      return;
+    }
+    edit.apply(conditions);
+    this.renderRoot.querySelector<HTMLDialogElement>(".condition-yaml")?.close();
+    this.yamlEdit = null;
+  }
+
+  private renderConditionYaml() {
+    const edit = this.yamlEdit;
+    if (!edit) return nothing;
+    return html`<dialog class="condition-yaml" aria-labelledby="condition-yaml-title" @close=${() => { if (this.yamlEdit === edit) this.yamlEdit = null; }}>
+      <h3 id="condition-yaml-title">${edit.list ? this.text("Conditions YAML", "Bedingungen (YAML)") : this.text("Condition YAML", "Bedingung (YAML)")}</h3>
+      ${customElements.get("ha-code-editor") ? html`
+        <ha-code-editor mode="yaml" .value=${edit.source} disable-fullscreen
+          @value-changed=${(e: CustomEvent<{ value: string }>) => { edit.source = e.detail.value; }}
+          @editor-save=${() => this.applyConditionYaml()}></ha-code-editor>
+      ` : html`
+        <textarea aria-labelledby="condition-yaml-title" .value=${edit.source} spellcheck="false" autofocus
+          @input=${(e: Event) => { edit.source = (e.target as HTMLTextAreaElement).value; }}></textarea>
+      `}
+      ${this.yamlError ? html`<p class="notice error" role="alert">${this.yamlError}</p>` : nothing}
+      <div class="row end">
+        <form method="dialog"><button>${this.text("Cancel", "Abbrechen")}</button></form>
+        <button class="primary" @click=${() => this.applyConditionYaml()}>${this.text("Apply YAML", "YAML übernehmen")}</button>
+      </div>
+    </dialog>`;
   }
 
   private renderActivationDropZone(position: number) {
@@ -1294,7 +1471,7 @@ export class CurveSchedulerEditor extends LitElement {
     for (let d = 1; d <= days; d++) {
       const iso = isoDate(new Date(year, month, d, 12));
       const serverDay = this._calendar?.[iso];
-      const hasConditions = this._draft.activations?.some(a => a.type === "condition");
+      const hasConditions = this._draft.activations?.some(a => activationConditions(a).some(node => !isCalendarCondition(node)));
       const resolved = serverDay ? { profileId: serverDay.profile_id, reason: serverDay.reason }
         : hasConditions ? { profileId: "", reason: "pending" }
         : resolveDay(this._draft, iso, (day, source) => this._holidays[`${this._month}/${source}`]?.has(day) ?? false);
@@ -1328,7 +1505,7 @@ export class CurveSchedulerEditor extends LitElement {
           ›
         </button>
       </div>
-      ${!this._calendar && this._draft.activations?.some(a => a.type === "condition") ? html`<p class="muted" role="status">${this.language.startsWith("de") ? "Kalendervorschau noch nicht verfügbar. Bedingungen müssen gültig sein." : "Calendar preview not yet available. Conditions must be valid."}</p>` : nothing}
+      ${!this._calendar && this._draft.activations?.some(a => activationConditions(a).some(node => !isCalendarCondition(node))) ? html`<p class="muted" role="status">${this.language.startsWith("de") ? "Kalendervorschau noch nicht verfügbar. Bedingungen müssen gültig sein." : "Calendar preview not yet available. Conditions must be valid."}</p>` : nothing}
       <div class="calendar">
         ${weekdayNames.map((name) => html`<div class="cell head">${name}</div>`)} ${cells}
       </div>
@@ -1532,7 +1709,7 @@ export class CurveSchedulerEditor extends LitElement {
       }}>${text("Clear offset", "Versatz zurücksetzen")}</button>` : nothing}
     </div>${this.renderTabs()}
       <div class="body" role="tabpanel">${body}</div>
-      ${this.renderFooter()}`;
+      ${this.renderFooter()}${this.renderConditionYaml()}`;
   }
 
   static styles = [
@@ -1544,9 +1721,14 @@ export class CurveSchedulerEditor extends LitElement {
         gap: var(--zp-gap);
       }
       .condition-fields { display: grid; gap: 10px; min-width: 0; }
-      .condition-group, .condition-child { min-width: 0; margin: 8px 0; padding: 12px; border: 1px solid var(--divider-color); border-radius: 10px; display: grid; gap: 10px; }
+      .condition-group, .condition-child { min-width: 0; padding: 12px; border: 1px solid var(--divider-color); border-radius: 10px; }
       .condition-group { border-left: 3px solid var(--primary-color); }
-      .condition-group legend { padding: 0 6px; font-weight: 500; font-size: 14px; }
+      .condition-child summary { cursor: pointer; }
+      .condition-child[open] > summary { margin-bottom: 12px; }
+      .condition-yaml { width: min(620px, calc(100% - 32px)); box-sizing: border-box; border: 1px solid var(--divider-color); border-radius: 12px; color: var(--primary-text-color); background: var(--card-background-color, var(--primary-background-color, white)); }
+      .condition-yaml::backdrop { background: rgb(0 0 0 / 45%); }
+      .condition-yaml textarea { display: block; box-sizing: border-box; width: 100%; min-height: 230px; resize: vertical; font: 14px monospace; color: inherit; background: var(--primary-background-color); }
+      .condition-yaml .row { margin-top: 12px; }
       .condition-fields ha-entity-picker { display: block; min-width: 0; width: 100%; }
       h3 {
         margin: 4px 0;
@@ -1581,6 +1763,8 @@ export class CurveSchedulerEditor extends LitElement {
         gap: var(--zp-gap);
         min-width: 0;
       }
+      .plan-row { display: flex; align-items: flex-start; gap: 8px; }
+      .plan-order { flex: none; margin-inline-start: auto; }
       .chips {
         display: flex;
         flex-wrap: wrap;
@@ -1717,10 +1901,6 @@ export class CurveSchedulerEditor extends LitElement {
         min-width: 0;
       }
       /* Keep native drag sources attached; CSS order provides the live preview. */
-      .weekday-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text-color); }
-      .weekday-select { border: 1px solid var(--divider-color); border-radius: var(--zp-radius); color: var(--primary-text-color); font-size: 16px; }
-      .weekday-select summary { cursor: pointer; padding: 12px; min-height: var(--zp-touch); box-sizing: border-box; }
-      .weekday-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 12px; padding: 0 12px 12px; }
       .activation-list { display: flex; flex-direction: column; }
       .activation-drop-zone { display: none; }
       .dragging .activation-drop-zone {
@@ -1732,7 +1912,7 @@ export class CurveSchedulerEditor extends LitElement {
         border-color: var(--primary-color); color: var(--primary-color);
         background: color-mix(in srgb, var(--primary-color) 10%, transparent);
       }
-      .activation.drag-preview { opacity: .5; outline: 2px dashed var(--primary-color); }
+      .drag-preview { opacity: .5; outline: 2px dashed var(--primary-color); }
       .activation { display: flex; flex-direction: column; gap: 12px; border: 1px solid var(--divider-color); border-left: 4px solid var(--primary-color); border-radius: 8px; padding: 12px; margin-bottom: 12px; }
       .week-row.holiday {
         margin-top: 8px;

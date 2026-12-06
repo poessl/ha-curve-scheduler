@@ -12,6 +12,7 @@ export const MAX_PROFILES = 20;
 export const MAX_EXCEPTIONS = 200;
 export const MAX_NAME_LENGTH = 40;
 export const MAX_NOTE_LENGTH = 100;
+export const MAX_ACTIVATION_DELAY = 2_147_483_647;
 export const WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 export type Weekday = (typeof WEEKDAYS)[number];
 
@@ -37,7 +38,32 @@ export interface SchedulePoint extends AnchorMetadata {
   v: number;
 }
 
-export interface Activation { type: "weekday" | "holiday" | "condition"; condition?: Record<string, unknown>; profile: string; days?: Weekday[]; day?: Weekday; source?: string; }
+export type Condition = Record<string, unknown>;
+
+export interface Activation {
+  profile: string;
+  conditions?: Condition[];
+  delay?: number;
+  // Schedules saved before the condition list was introduced.
+  type?: "weekday" | "holiday" | "condition";
+  condition?: Condition;
+  days?: Weekday[];
+  day?: Weekday;
+  source?: string;
+}
+
+export function activationConditions(activation: Activation): Condition[] {
+  if (activation.conditions) return activation.conditions;
+  if (activation.type === "weekday") {
+    return [{ condition: "curve_scheduler_weekday", days: activation.days ?? (activation.day ? [activation.day] : []) }];
+  }
+  if (activation.type === "holiday") return [{ condition: "curve_scheduler_holiday", source: activation.source ?? "" }];
+  return activation.condition ? [activation.condition] : [];
+}
+
+export function isCalendarCondition(node: Condition): boolean {
+  return ["curve_scheduler_weekday", "curve_scheduler_month", "curve_scheduler_holiday"].includes(String(node.condition));
+}
 
 export interface Profile {
   apply_offset?: boolean;
@@ -63,11 +89,16 @@ export interface Schedule {
   activations?: Activation[];
   curve?: NumericPoint[];
   profiles: Record<string, Profile>;
+  profile_order?: string[];
   week: Record<Weekday, string>;
   holiday_profile: string;
   fallback_profile?: string;
   exceptions: ScheduleException[];
   auto_cleanup: boolean;
+}
+
+export function profileIds(schedule: Schedule): string[] {
+  return schedule.profile_order ?? Object.keys(schedule.profiles);
 }
 
 export interface InstanceConfig {
@@ -261,10 +292,22 @@ export function validateSchedule(data: Schedule, min: number, max: number, axis?
     }
   };
   if (data.fallback_profile !== undefined) checkReference(data.fallback_profile, "fallback_profile");
+  if (data.profile_order !== undefined && (data.profile_order.length !== Object.keys(profiles).length
+    || new Set(data.profile_order).size !== data.profile_order.length
+    || data.profile_order.some(id => !Object.hasOwn(profiles, id)))) add("invalid_format", "profile_order");
   if (data.activations) {
     if (data.activations.length > MAX_EXCEPTIONS) add("invalid_format", "activations");
     data.activations.forEach((a, i) => {
       checkReference(a.profile, `activations.${i}.profile`);
+      if (a.delay !== undefined && (!Number.isInteger(a.delay) || a.delay < 0 || a.delay > MAX_ACTIVATION_DELAY)) {
+        add("invalid_format", `activations.${i}.delay`);
+      }
+      if (a.conditions !== undefined) {
+        if (!a.conditions.length || a.conditions.some(node => !node || typeof node !== "object" || Array.isArray(node))) {
+          add("invalid_format", `activations.${i}.conditions`);
+        }
+        return;
+      }
       const days = a.days ?? [a.day!];
       if (a.type === "condition") {
         if (!a.condition || typeof a.condition !== "object" || Array.isArray(a.condition)) add("invalid_format", `activations.${i}.condition`);
@@ -361,8 +404,17 @@ export function resolveDay(
   }
   if (data.activations) {
     for (const a of data.activations) {
-      if (a.type === "weekday" && (a.days ?? [a.day]).includes(weekdayOf(day))) return { profileId: a.profile, reason: "weekday" };
-      if (a.type === "holiday" && isHoliday(day, a.source)) return { profileId: a.profile, reason: "holiday" };
+      const conditions = activationConditions(a);
+      if (conditions.length && conditions.every(node => {
+        if (node.condition === "curve_scheduler_weekday") return Array.isArray(node.days) && node.days.includes(weekdayOf(day));
+        if (node.condition === "curve_scheduler_month") return Array.isArray(node.months) && node.months.includes(parseIsoDate(day).getMonth() + 1);
+        return node.condition === "curve_scheduler_holiday" && typeof node.source === "string" && isHoliday(day, node.source);
+      })) {
+        const [node] = conditions;
+        const reason = conditions.length === 1 && node.condition === "curve_scheduler_weekday" ? "weekday"
+          : conditions.length === 1 && node.condition === "curve_scheduler_holiday" ? "holiday" : "condition";
+        return { profileId: a.profile, reason };
+      }
     }
     return { profileId: data.fallback_profile ?? Object.keys(data.profiles)[0], reason: "fallback" };
   }

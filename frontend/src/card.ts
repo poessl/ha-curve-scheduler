@@ -13,7 +13,7 @@ import {
 import { formatValue } from "./format";
 import { languageOf, translator, type Translate, type TranslationKey } from "./i18n";
 import { Interpolator, buildTimeline, parseTime, type Point } from "./interpolation";
-import { addDays, profilePoints, type InstanceData } from "./model";
+import { addDays, profileIds, profilePoints, type InstanceData } from "./model";
 import { sharedStyles } from "./styles";
 import "./curve";
 import "./editor";
@@ -245,7 +245,7 @@ export class CurveSchedulerCard extends LitElement {
   private openHolidayForm(): void {
     const data = this._data!;
     const today = data.state.now.slice(0, 10);
-    const profiles = Object.keys(data.schedule.profiles);
+    const profiles = profileIds(data.schedule);
     const profile =
       profiles.find((id) => /urlaub|holiday|vacation|day_off/i.test(id)) ?? profiles[0];
     this._holidayForm = {
@@ -368,8 +368,8 @@ export class CurveSchedulerCard extends LitElement {
             <option value="auto" ?selected=${modeValue === "auto"}>
               ${this.t("today.mode.auto")}
             </option>
-            ${Object.entries(schedule.profiles).map(
-              ([id, p]) => html`<option value=${id} ?selected=${modeValue === id}>${p.name}</option>`,
+            ${profileIds(schedule).map(
+              id => html`<option value=${id} ?selected=${modeValue === id}>${schedule.profiles[id].name}</option>`,
             )}
           </select>
         </label>
@@ -411,8 +411,8 @@ export class CurveSchedulerCard extends LitElement {
         <label class="field grow">
           ${this.t("holiday.profile")}
           <select @change=${update("profile")}>
-            ${Object.entries(data.schedule.profiles).map(
-              ([id, p]) => html`<option value=${id} ?selected=${id === form.profile}>${p.name}</option>`,
+            ${profileIds(data.schedule).map(
+              id => html`<option value=${id} ?selected=${id === form.profile}>${data.schedule.profiles[id].name}</option>`,
             )}
           </select>
         </label>

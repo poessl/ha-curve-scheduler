@@ -130,6 +130,9 @@ class CurveSchedulerRuntime:
         self._activation_unsub: CALLBACK_TYPE | None = None
         self._conditions: dict[int, ScheduleCondition] = {}
         self._condition_entities: set[str] = set()
+        self._active_profile: DayProfile | None = None
+        self._pending_activation: tuple[int, datetime] | None = None
+        self._delay_unsub: CALLBACK_TYPE | None = None
         self.current: ComputedValue | None = None
         self.last_written: float | None = None
         self._write_contexts: deque[str] = deque(maxlen=64)
@@ -211,7 +214,9 @@ class CurveSchedulerRuntime:
     def target_enabled(self) -> bool:
         """Return whether the curve and active plan allow target updates."""
         now = dt_util.now()
-        profile_id = self.day_profile(now.date(), now).profile_id
+        profile_id = (self._active_profile or self.day_profile(now.date(), now)).profile_id
+        if profile_id not in self.data["profiles"]:
+            profile_id = self.day_profile(now.date(), now).profile_id
         return self.enabled and bool(self.data["profiles"][profile_id].get("apply_target", True))
 
     @property
@@ -315,9 +320,15 @@ class CurveSchedulerRuntime:
         entities: set[str] = set()
         try:
             for index, activation in enumerate(data.get("activations", [])):
-                if activation["type"] == "condition":
+                if "conditions" in activation or activation.get("type") == "condition":
+                    field = "conditions" if "conditions" in activation else "condition"
+                    config = (
+                        {"condition": "and", "conditions": activation["conditions"]}
+                        if field == "conditions"
+                        else activation["condition"]
+                    )
                     checker, dependencies = await async_compile_schedule_condition(
-                        self.hass, activation["condition"]
+                        self.hass, config
                     )
                     compiled[index] = checker
                     entities.update(dependencies)
@@ -327,7 +338,7 @@ class CurveSchedulerRuntime:
             raise ScheduleValidationError(
                 [
                     ValidationIssue(
-                        "invalid_condition", f"activations.{index}.condition", {"detail": str(err)}
+                        "invalid_condition", f"activations.{index}.{field}", {"detail": str(err)}
                     )
                 ]
             ) from err
@@ -345,14 +356,22 @@ class CurveSchedulerRuntime:
         except HomeAssistantError:
             return False
 
-    def _sync_activation_sources(self) -> None:
-        sources = {a["source"] for a in self.data.get("activations", []) if a["type"] == "holiday"}
+    def _activation_holiday_sources(self) -> set[str]:
+        sources = {
+            a["source"]
+            for a in self.data.get("activations", [])
+            if a.get("type") == "holiday" and "conditions" not in a
+        }
         sources.update(
             rule["source"]
             for compiled in self._conditions.values()
             for rule in compiled.date_rules.values()
             if rule["condition"] == "curve_scheduler_holiday"
         )
+        return sources
+
+    def _sync_activation_sources(self) -> None:
+        sources = self._activation_holiday_sources()
         self.activation_holidays = {
             source: self.activation_holidays.get(source) or HolidayProvider(self.hass, source)
             for source in sources
@@ -410,6 +429,7 @@ class CurveSchedulerRuntime:
         """Remove listeners and timers."""
         ir.async_delete_issue(self.hass, "curve_scheduler", f"anchors_{self.entry.entry_id}")
         self._stopped = True
+        self._cancel_activation_delay()
         if self._tick_unsub:
             self._tick_unsub()
             self._tick_unsub = None
@@ -487,11 +507,10 @@ class CurveSchedulerRuntime:
                     or not math.isclose(value, self.last_written, abs_tol=1e-6)
                 )
             ):
-                base = self.compute_at(dt_util.now()).value
+                base = self._compute(dt_util.now()).value
                 if base is not None:
                     self.data["offset"] = value - base
                     self.hass.async_create_task(self._async_persist())
-                    self._compute(dt_util.now())
                     self._notify()
         if is_available and not was_available:
             if self._unavailable_warned:
@@ -554,10 +573,16 @@ class CurveSchedulerRuntime:
             self.data, day, self._is_holiday, lambda index: self._matches_condition(index, day)
         )
 
-    def timeline_profiles(self, at: datetime) -> list[tuple[date, DayProfile]]:
+    def timeline_profiles(
+        self, at: datetime, selected: DayProfile | None = None
+    ) -> list[tuple[date, DayProfile]]:
         """Return the profiles of the five timeline days around ``at``."""
         local = dt_util.as_local(at)
-        return [(day, self.day_profile(day, local)) for day in timeline_days(local.date())]
+        today = local.date()
+        return [
+            (day, selected if day == today and selected else self.day_profile(day, local))
+            for day in timeline_days(today)
+        ]
 
     def resolved_profile(
         self, profile_id: str, *, sort_result: bool = True
@@ -618,13 +643,13 @@ class CurveSchedulerRuntime:
             )
         return result
 
-    def compute_at(self, at: datetime) -> ComputedValue:
+    def compute_at(self, at: datetime, selected: DayProfile | None = None) -> ComputedValue:
         """Compute output, making invalid resolved geometry unavailable."""
         try:
-            return self._compute_at(at)
+            return self._compute_at(at, selected)
         except ScheduleValidationError as err:
             local = dt_util.as_local(at)
-            selected = self.day_profile(local.date(), local)
+            selected = selected or self.day_profile(local.date(), local)
             return ComputedValue(
                 None,
                 None,
@@ -636,12 +661,12 @@ class CurveSchedulerRuntime:
                 err.issues,
             )
 
-    def _compute_at(self, at: datetime) -> ComputedValue:
+    def _compute_at(self, at: datetime, selected: DayProfile | None) -> ComputedValue:
         """Compute the setpoint for a point in time."""
         local = dt_util.as_local(at)
         if self.axis["source"] != "time_of_day":
             x = input_value(self.hass, local, self.axis)
-            resolved = self.day_profile(local.date(), local)
+            resolved = selected or self.day_profile(local.date(), local)
             raw = (
                 evaluate_curve(
                     [{"x": x, "v": v} for x, v in self.resolved_profile(resolved.profile_id)],
@@ -662,7 +687,7 @@ class CurveSchedulerRuntime:
                 else None
             )
             return ComputedValue(raw, value, resolved.profile_id, resolved.reason, None, None, x)
-        days = self.timeline_profiles(local)
+        days = self.timeline_profiles(local, selected)
         timeline = build_timeline([self.resolved_profile(dp.profile_id) for _, dp in days])
         x = local.hour * 60 + local.minute + local.second / 60.0
         raw = interpolate(timeline, x, self.mode)
@@ -678,8 +703,50 @@ class CurveSchedulerRuntime:
         return ComputedValue(raw, value, today.profile_id, today.reason, next_time, next_value, x)
 
     def _compute(self, now: datetime) -> ComputedValue:
-        self.current = self.compute_at(now)
+        self._active_profile = self._select_live_profile(dt_util.as_local(now))
+        self.current = self.compute_at(now, self._active_profile)
         return self.current
+
+    def _cancel_activation_delay(self) -> None:
+        self._pending_activation = None
+        if self._delay_unsub:
+            self._delay_unsub()
+            self._delay_unsub = None
+
+    def _select_live_profile(self, now: datetime) -> DayProfile:
+        selected = self.day_profile(now.date(), now)
+        index = selected.activation_index
+        active = self._active_profile
+        if index is None or (active and active.activation_index == index):
+            self._cancel_activation_delay()
+            return selected
+        delay = self.data["activations"][index].get("delay", 0)
+        if not delay:
+            self._cancel_activation_delay()
+            return selected
+
+        utc_now = dt_util.as_utc(now)
+        if self._pending_activation and self._pending_activation[0] == index:
+            if utc_now >= self._pending_activation[1]:
+                self._cancel_activation_delay()
+                return selected
+        else:
+            self._cancel_activation_delay()
+            deadline = utc_now + timedelta(seconds=delay)
+            self._pending_activation = (index, deadline)
+            self._delay_unsub = async_track_point_in_utc_time(
+                self.hass, self._async_activation_delay_elapsed, deadline
+            )
+        if active and active.profile_id in self.data["profiles"]:
+            return active
+        return DayProfile(self.data["fallback_profile"], "fallback")
+
+    @callback
+    def _async_activation_delay_elapsed(self, deadline: datetime) -> None:
+        if not self._pending_activation or self._pending_activation[1] != deadline:
+            return
+        self._delay_unsub = None
+        self.hass.async_create_task(self.async_update(force=True))
 
     async def async_preview(
         self, day: date, schedule: dict[str, Any] | None, step_minutes: int
@@ -722,17 +789,9 @@ class CurveSchedulerRuntime:
         preview._condition_entities = set()
         try:
             await preview._async_prepare_conditions(preview.data)
-            sources = {
-                a["source"] for a in preview.data.get("activations", []) if a["type"] == "holiday"
-            }
-            sources.update(
-                rule["source"]
-                for compiled in preview._conditions.values()
-                for rule in compiled.date_rules.values()
-                if rule["condition"] == "curve_scheduler_holiday"
-            )
             preview.activation_holidays = {
-                source: HolidayProvider(self.hass, source) for source in sources
+                source: HolidayProvider(self.hass, source)
+                for source in preview._activation_holiday_sources()
             }
             for provider in preview.activation_holidays.values():
                 await provider.async_ensure(start - timedelta(days=2), end + timedelta(days=2))
@@ -826,7 +885,9 @@ class CurveSchedulerRuntime:
                 now.date() - timedelta(days=2), now.date() + timedelta(days=3)
             )
         self._log_anchor_sources()
-        computed = self._compute(now)
+        if self._stopped:
+            return
+        computed = self._compute(dt_util.now())
         self._report_anchor_errors(computed.errors or [])
         adjusted = self.adjusted_value(computed.value)
         if adjusted is not None:
@@ -959,7 +1020,15 @@ class CurveSchedulerRuntime:
         if issues:
             raise ScheduleValidationError(issues)
         normalized = normalize_schedule(schedule)
+        if "profile_order" in self.data and "profile_order" not in normalized:
+            order = dict.fromkeys([*self.data["profile_order"], *normalized["profiles"]])
+            normalized["profile_order"] = [key for key in order if key in normalized["profiles"]]
         await self._async_prepare_conditions(normalized)
+        if normalized.get("activations") != self.data.get("activations"):
+            self._cancel_activation_delay()
+            if self._active_profile:
+                active = self._active_profile
+                self._active_profile = DayProfile(active.profile_id, active.reason)
         self.data.update(normalized)
         self._sync_activation_sources()
         self.data["revision"] = self.revision + 1
@@ -1107,7 +1176,7 @@ class CurveSchedulerRuntime:
         now = dt_util.now()
         current = self.current or self.compute_at(now)
         in_one_hour = self.compute_at(now + timedelta(hours=1))
-        profiles = self.timeline_profiles(now)
+        profiles = self.timeline_profiles(now, self._active_profile)
         return {
             "resolved_profiles": self.resolved_profiles(),
             "now": now.isoformat(),

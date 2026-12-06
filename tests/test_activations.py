@@ -1,12 +1,14 @@
 """Ordered plan activation, persistence, migration and validation regressions."""
 
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 import pytest
+from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.curve_scheduler.model import (
     normalize_schedule,
@@ -53,6 +55,10 @@ def test_first_match_exceptions_and_fallback() -> None:
         [{"type": "weekday", "day": "bad", "profile": "workday"}],
         [{"type": "holiday", "source": "sensor.bad", "profile": "workday"}],
         [{"type": "weekday", "day": "mon", "profile": "missing"}],
+        [{"profile": "workday", "conditions": []}],
+        [{"profile": "workday", "conditions": ["bad"]}],
+        [{"profile": "workday", "conditions": [{"condition": "state"}], "delay": -1}],
+        [{"profile": "workday", "conditions": [{"condition": "state"}], "delay": True}],
     ],
 )
 def test_invalid_activations(entries) -> None:
@@ -167,9 +173,73 @@ async def test_configured_fallback_survives_reload(hass: HomeAssistant) -> None:
     schedule = runtime.schedule_dict()
     schedule["activations"] = []
     schedule["fallback_profile"] = "day_off"
+    schedule["profile_order"] = ["day_off", "workday"]
     await runtime.async_save_schedule(schedule, runtime.revision)
     assert runtime.current.profile_id == "day_off"
     assert runtime.current.reason == "fallback"
     await hass.config_entries.async_reload(entry.entry_id)
     assert entry.runtime_data.data["fallback_profile"] == "day_off"
+    assert entry.runtime_data.schedule_dict()["profile_order"] == ["day_off", "workday"]
     assert entry.runtime_data.current.profile_id == "day_off"
+
+
+async def test_implicit_and_and_delay_recheck_after_preemption(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-11-26T14:00:00+00:00")
+    entry = await numeric_entry(hass)
+    runtime = entry.runtime_data
+    data = runtime.schedule_dict()
+    data["exceptions"] = []
+    data["fallback_profile"] = "workday"
+    data["profiles"]["workday"]["curve"] = [{"x": 0, "v": 30}]
+    data["profiles"]["day_off"]["curve"] = [{"x": 0, "v": 60}]
+    data["activations"] = [
+        {
+            "profile": "workday",
+            "conditions": [
+                {"condition": "state", "entity_id": "input_boolean.priority", "state": "on"}
+            ],
+        },
+        {
+            "profile": "day_off",
+            "delay": 10,
+            "conditions": [
+                {"condition": "state", "entity_id": "input_boolean.ready", "state": "on"},
+                {"condition": "state", "entity_id": "input_boolean.allowed", "state": "on"},
+            ],
+        },
+    ]
+
+    async def set_state(entity: str, state: str) -> None:
+        hass.states.async_set(f"input_boolean.{entity}", state)
+        await hass.async_block_till_done()
+
+    async def advance(seconds: int) -> None:
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+    await runtime.async_save_schedule(data, runtime.revision)
+    await set_state("ready", "on")
+    await advance(10)
+    assert runtime.current.value == 30
+    await set_state("allowed", "on")
+    await advance(5)
+    assert runtime.current.value == 30
+    await set_state("priority", "on")
+    await set_state("priority", "off")
+    await advance(5)
+    assert runtime.current.value == 30
+
+    # Lose the match as the timer expires, before its update runs.
+    freezer.tick(timedelta(seconds=5))
+    hass.states.async_set("input_boolean.allowed", "off")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert runtime.current.value == 30
+    await set_state("allowed", "on")
+    await advance(9)
+    assert runtime.current.value == 30
+    await advance(1)
+    assert runtime.current.value == 60
