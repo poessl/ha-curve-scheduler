@@ -7,6 +7,7 @@
 ### Features
 
 - Add activation delays and condition editing
+- Generate changelogs and publish releases on tags
 
 ### Fixes
 
