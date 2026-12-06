@@ -136,6 +136,7 @@ class CurveSchedulerRuntime:
         self._conditions: dict[int, ScheduleCondition] = {}
         self._condition_entities: set[str] = set()
         self._active_profile: DayProfile | None = None
+        self._live_timeline: dict[date, DayProfile] = {}
         self._pending_activation: tuple[int, datetime] | None = None
         self._delay_unsub: CALLBACK_TYPE | None = None
         self.current: ComputedValue | None = None
@@ -627,6 +628,19 @@ class CurveSchedulerRuntime:
         """Return the profiles of the five timeline days around ``at``."""
         local = dt_util.as_local(at)
         today = local.date()
+        if selected is not None and self._pending_activation is not None:
+            # Neighboring days contribute to today's interpolation and live graph.
+            # Keep their committed plans until the pending activation takes effect.
+            return [
+                (
+                    day,
+                    previous
+                    if (previous := self._live_timeline.get(day))
+                    and previous.profile_id in self.data["profiles"]
+                    else selected,
+                )
+                for day in timeline_days(today)
+            ]
         return [
             (day, selected if day == today and selected else self.day_profile(day, local))
             for day in timeline_days(today)
@@ -752,6 +766,8 @@ class CurveSchedulerRuntime:
 
     def _compute(self, now: datetime) -> ComputedValue:
         self._active_profile = self._select_live_profile(dt_util.as_local(now))
+        if self._pending_activation is None:
+            self._live_timeline = dict(self.timeline_profiles(now, self._active_profile))
         self.current = self.compute_at(now, self._active_profile)
         return self.current
 
@@ -1223,7 +1239,10 @@ class CurveSchedulerRuntime:
         """Return the live state for the card."""
         now = dt_util.now()
         current = self.current or self.compute_at(now)
-        in_one_hour = self.compute_at(now + timedelta(hours=1))
+        in_one_hour = self.compute_at(
+            now + timedelta(hours=1),
+            self._active_profile if self._pending_activation else None,
+        )
         profiles = self.timeline_profiles(now, self._active_profile)
         return {
             "resolved_profiles": self.resolved_profiles(),

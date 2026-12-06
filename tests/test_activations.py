@@ -290,3 +290,50 @@ async def test_short_time_window_supersedes_delay_between_ticks(
         await hass.async_block_till_done()
         assert runtime.current.profile_id == profile
         assert runtime.current.reason == reason
+
+
+async def test_daily_delay_holds_target_and_entire_graph(
+    hass: HomeAssistant, berlin: None, freezer: FrozenDateTimeFactory
+) -> None:
+    from homeassistant.setup import async_setup_component
+
+    from .conftest import TARGET
+
+    assert await async_setup_component(
+        hass,
+        "input_number",
+        {"input_number": {"zirkulation_soll": {"min": 0, "max": 70, "step": 0.5, "initial": 30}}},
+    )
+    await hass.async_block_till_done()
+    freezer.move_to("2026-11-26T12:00:00+01:00")
+    entry = await setup_entry(hass, make_entry(min_value=0))
+    runtime = entry.runtime_data
+    data = runtime.schedule_dict()
+    data["exceptions"] = []
+    data["fallback_profile"] = "workday"
+    data["profiles"]["workday"]["points"] = [{"t": "00:00", "v": 30}]
+    data["profiles"]["day_off"]["points"] = [{"t": "00:00", "v": 5}]
+    data["activations"] = [
+        {
+            "profile": "day_off",
+            "delay": 15,
+            "conditions": [
+                {"condition": "state", "entity_id": "binary_sensor.delay", "state": "on"}
+            ],
+        }
+    ]
+    hass.states.async_set("binary_sensor.delay", "off")
+    await runtime.async_save_schedule(data, runtime.revision)
+    assert float(hass.states.get(TARGET).state) == 30
+    hass.states.async_set("binary_sensor.delay", "on")
+    await hass.async_block_till_done()
+    for seconds in (0, 14, 15):
+        freezer.move_to(f"2026-11-26T12:00:{seconds:02d}+01:00")
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        expected = 30 if seconds < 15 else 5
+        assert runtime.current.value == expected
+        assert float(hass.states.get(TARGET).state) == expected
+        assert {day["profile_id"] for day in runtime.state_dict()["timeline"]} == {
+            "workday" if seconds < 15 else "day_off"
+        }
