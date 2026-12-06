@@ -183,8 +183,18 @@ async def test_configured_fallback_survives_reload(hass: HomeAssistant) -> None:
     assert entry.runtime_data.current.profile_id == "day_off"
 
 
+@pytest.mark.parametrize(
+    "priority_condition",
+    [
+        {"condition": "state", "entity_id": "input_boolean.priority", "state": "on"},
+        {
+            "condition": "template",
+            "value_template": "{{ is_state('input_boolean.priority', 'on') }}",
+        },
+    ],
+)
 async def test_implicit_and_and_delay_recheck_after_preemption(
-    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, priority_condition: dict[str, str]
 ) -> None:
     freezer.move_to("2026-11-26T14:00:00+00:00")
     entry = await numeric_entry(hass)
@@ -197,9 +207,7 @@ async def test_implicit_and_and_delay_recheck_after_preemption(
     data["activations"] = [
         {
             "profile": "workday",
-            "conditions": [
-                {"condition": "state", "entity_id": "input_boolean.priority", "state": "on"}
-            ],
+            "conditions": [priority_condition],
         },
         {
             "profile": "day_off",
@@ -207,6 +215,7 @@ async def test_implicit_and_and_delay_recheck_after_preemption(
             "conditions": [
                 {"condition": "state", "entity_id": "input_boolean.ready", "state": "on"},
                 {"condition": "state", "entity_id": "input_boolean.allowed", "state": "on"},
+                {"condition": "curve_scheduler_weekday", "days": ["mon"], "enabled": False},
             ],
         },
     ]
@@ -243,3 +252,41 @@ async def test_implicit_and_and_delay_recheck_after_preemption(
     assert runtime.current.value == 30
     await advance(1)
     assert runtime.current.value == 60
+
+
+async def test_short_time_window_supersedes_delay_between_ticks(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    await hass.config.async_set_time_zone("UTC")
+    freezer.move_to("2026-11-26T14:00:00+00:00")
+    entry = await numeric_entry(hass)
+    runtime = entry.runtime_data
+    data = runtime.schedule_dict()
+    data["exceptions"] = []
+    data["fallback_profile"] = "workday"
+    data["activations"] = [
+        {
+            "profile": "workday",
+            "conditions": [{"condition": "time", "after": "14:00:03", "before": "14:00:06"}],
+        },
+        {
+            "profile": "day_off",
+            "delay": 10,
+            "conditions": [
+                {"condition": "state", "entity_id": "input_boolean.ready", "state": "on"},
+            ],
+        },
+    ]
+    hass.states.async_set("input_boolean.ready", "on")
+    await runtime.async_save_schedule(data, runtime.revision)
+    for seconds, reason, profile in [
+        (4, "condition", "workday"),
+        (7, "condition", "workday"),
+        (10, "condition", "workday"),
+        (17, "condition", "day_off"),
+    ]:
+        freezer.move_to(f"2026-11-26T14:00:{seconds:02d}+00:00")
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+        assert runtime.current.profile_id == profile
+        assert runtime.current.reason == reason

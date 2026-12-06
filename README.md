@@ -210,12 +210,12 @@ condition to change its type or settings.
 - **Time of day:** set **After (inclusive)** and/or **Before (exclusive)** in HA
   local time. For example, 08:00–18:00 includes 08:00 but excludes 18:00. An
   overnight range such as 22:00–06:00 includes late evening and early morning.
-  Clear one bound for an open-ended range. These conditions are checked on output
-  updates, so a plan change can be delayed by up to one output tick.
+  Clear one bound for an open-ended range. The scheduler checks fixed time bounds
+  when they are reached, even between output ticks.
 - Choose **AND**, **OR** or **NOT** as the condition type to combine rules. Groups
   can contain all the types above, including nested groups. NOT matches when
-  none of its children match. Changes to directly referenced entities update plan
-  selection automatically. Template conditions are checked on output updates.
+  none of its children match. Plan selection updates when directly referenced
+  entities or template condition results change.
 
 For example, add **Month of year** with
 November, December, January and February, then **Time of day** from 22:00 to
@@ -485,6 +485,7 @@ A plan can change during a day, for example when a time condition starts matchin
 - Immediately after startup, **Save**, mode changes, holiday/activation source
   changes, enabling the curve, or **Apply now**.
 - When a delayed activation still matches at the end of its wait.
+- At fixed time condition bounds, and at midnight when any activation has a delay.
 - On sensor-input changes, subject to the write threshold.
 
 Choose an **Output tick** value and **Time unit** under **Curve settings → Configure**.

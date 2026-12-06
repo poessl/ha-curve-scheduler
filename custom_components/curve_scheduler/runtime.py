@@ -26,9 +26,13 @@ from homeassistant.core import (
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import (
+    TrackTemplate,
+    TrackTemplateResult,
     async_track_point_in_time,
     async_track_point_in_utc_time,
     async_track_state_change_event,
+    async_track_template_result,
+    async_track_time_change,
 )
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
@@ -128,6 +132,7 @@ class CurveSchedulerRuntime:
         self.holidays = HolidayProvider(hass, self.holiday_source)
         self.activation_holidays: dict[str, HolidayProvider] = {}
         self._activation_unsub: CALLBACK_TYPE | None = None
+        self._condition_unsubs: list[CALLBACK_TYPE] = []
         self._conditions: dict[int, ScheduleCondition] = {}
         self._condition_entities: set[str] = set()
         self._active_profile: DayProfile | None = None
@@ -394,6 +399,46 @@ class CurveSchedulerRuntime:
             if sources
             else None
         )
+        self._clear_condition_listeners()
+        clock_times = {
+            cutoff for compiled in self._conditions.values() for cutoff in compiled.clock_times
+        }
+        if any(activation.get("delay") for activation in self.data.get("activations", [])):
+            clock_times.add(time())
+        self._condition_unsubs.extend(
+            async_track_time_change(
+                self.hass,
+                self._async_condition_time_changed,
+                hour=cutoff.hour,
+                minute=cutoff.minute,
+                second=cutoff.second,
+            )
+            for cutoff in sorted(clock_times)
+        )
+        templates = {
+            template for compiled in self._conditions.values() for template in compiled.templates
+        }
+        if templates:
+            tracker = async_track_template_result(
+                self.hass,
+                [TrackTemplate(template, None) for template in templates],
+                self._async_condition_template_changed,
+            )
+            self._condition_unsubs.append(tracker.async_remove)
+
+    def _clear_condition_listeners(self) -> None:
+        for unsub in self._condition_unsubs:
+            unsub()
+        self._condition_unsubs.clear()
+
+    async def _async_condition_time_changed(self, _now: datetime) -> None:
+        await self.async_update(force=True)
+
+    @callback
+    def _async_condition_template_changed(
+        self, _event: Event[EventStateChangedData] | None, _results: list[TrackTemplateResult]
+    ) -> None:
+        self.hass.async_create_task(self.async_update(force=True))
 
     def _is_holiday(self, day: date, source: str | None = None) -> bool:
         provider = self.activation_holidays.get(source) if source else self.holidays
@@ -439,6 +484,7 @@ class CurveSchedulerRuntime:
         if self._activation_unsub:
             self._activation_unsub()
             self._activation_unsub = None
+        self._clear_condition_listeners()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -520,9 +566,11 @@ class CurveSchedulerRuntime:
             self._notify()
 
     @callback
-    def _async_holiday_source_changed(self, _event: Event[EventStateChangedData]) -> None:
-        self.holidays.clear()
-        for provider in self.activation_holidays.values():
+    def _async_holiday_source_changed(self, event: Event[EventStateChangedData]) -> None:
+        source = event.data["entity_id"]
+        if self.holidays.entity_id == source:
+            self.holidays.clear()
+        if (provider := self.activation_holidays.get(source)) is not None:
             provider.clear()
         self.hass.async_create_task(self.async_update(force=True))
 

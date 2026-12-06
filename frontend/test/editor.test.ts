@@ -613,6 +613,25 @@ it("previews a plan drag and saves the reordered badges without changing the fal
   expect(schedule.fallback_profile).toBe(ids[0]);
 });
 
+it("keeps plan edits made during an in-flight save dirty", async () => {
+  editor.language = "en";
+  await settle();
+  const root = editor.shadowRoot!;
+  root.querySelector<HTMLButtonElement>('[aria-label="Move plan right"]')!.click();
+  await settle();
+  const order = editor._draft.profile_order;
+  let finishSave!: (result: { ok: true; revision: number }) => void;
+  callWS.mockImplementation(() => new Promise(resolve => { finishSave = resolve; }));
+  const saving = editor.save();
+  root.querySelector<HTMLButtonElement>('[aria-label="Move plan left"]')!.click();
+  await settle();
+  finishSave({ ok: true, revision: 4 });
+  await saving;
+  expect(editor._base.profile_order).toEqual(order);
+  expect(editor._draft.profile_order).not.toEqual(order);
+  expect(editor.dirty).toBe(true);
+});
+
 it("updates the calendar and legend immediately after deleting the fallback plan and undoing", async () => {
   editor.language = "en";
   editor._draft = { ...editor._draft, activations: [], exceptions: [], profiles: {

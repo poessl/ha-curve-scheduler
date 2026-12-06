@@ -334,7 +334,9 @@ export class CurveSchedulerEditor extends LitElement {
   }
 
   async save(): Promise<void> {
-    const issues = validateSchedule(this._draft, this.data.config.min, this.data.config.max, this.config.axis);
+    if (this._saving) return;
+    const draft = this._draft;
+    const issues = validateSchedule(draft, this.data.config.min, this.data.config.max, this.config.axis);
     if (issues.length) {
       this._issues = issues;
       this.showMessage({ kind: "error", text: this.t("editor.fix_errors") }, 0);
@@ -346,13 +348,15 @@ export class CurveSchedulerEditor extends LitElement {
         this.hass,
         this.data.entry_id,
         this._baseRevision,
-        this._draft,
+        draft,
       );
       if (result.ok) {
-        this._base = clone(this._draft);
+        this._base = clone(draft);
         this._baseRevision = result.revision;
-        this._undo = [];
-        this._redo = [];
+        if (this._draft === draft) {
+          this._undo = [];
+          this._redo = [];
+        }
         this._issues = [];
         this._conflict = false;
         this.showMessage({ kind: "success", text: this.t("editor.saved") });
@@ -1330,7 +1334,7 @@ export class CurveSchedulerEditor extends LitElement {
     if (kind === "time") return html`<div class="condition-fields">${selector}<div class="row">${(["after", "before"] as const).map(bound => html`<label class="field grow">${text(bound === "after" ? "After (inclusive)" : "Before (exclusive)", bound === "after" ? "Ab (einschließlich)" : "Bis (ausschließlich)")}<input type="time" step="1" .value=${String(condition[bound] ?? "")} @change=${(e: Event) => {
       const next = { ...condition }; const value = (e.target as HTMLInputElement).value;
       if (value) next[bound] = value; else delete next[bound]; replace(next);
-    }}></label>`)}</div><p class="muted">${text("Home Assistant local time. Overnight ranges are supported; evaluated at each output update.", "Lokale Home-Assistant-Zeit. Zeiträume über Mitternacht sind möglich; Auswertung bei jeder Ausgangsaktualisierung.")}</p></div>`;
+    }}></label>`)}</div><p class="muted">${text("Home Assistant local time. Overnight ranges are supported.", "Lokale Home-Assistant-Zeit. Zeiträume über Mitternacht sind möglich.")}</p></div>`;
     if (kind === "curve_scheduler_weekday") return html`<div class="condition-fields">${selector}<div class="row">${WEEKDAYS.map(day => html`<label class="check"><input type="checkbox" .checked=${((condition.days ?? []) as string[]).includes(day)} @change=${(e: Event) => {
       const days = new Set((condition.days ?? []) as string[]);
       if ((e.target as HTMLInputElement).checked) days.add(day); else days.delete(day);

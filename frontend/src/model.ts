@@ -62,7 +62,7 @@ export function activationConditions(activation: Activation): Condition[] {
 }
 
 export function isCalendarCondition(node: Condition): boolean {
-  return ["curve_scheduler_weekday", "curve_scheduler_month", "curve_scheduler_holiday"].includes(String(node.condition));
+  return node.enabled === false || ["curve_scheduler_weekday", "curve_scheduler_month", "curve_scheduler_holiday"].includes(String(node.condition));
 }
 
 export interface Profile {
@@ -406,13 +406,14 @@ export function resolveDay(
     for (const a of data.activations) {
       const conditions = activationConditions(a);
       if (conditions.length && conditions.every(node => {
+        if (node.enabled === false) return true;
         if (node.condition === "curve_scheduler_weekday") return Array.isArray(node.days) && node.days.includes(weekdayOf(day));
         if (node.condition === "curve_scheduler_month") return Array.isArray(node.months) && node.months.includes(parseIsoDate(day).getMonth() + 1);
         return node.condition === "curve_scheduler_holiday" && typeof node.source === "string" && isHoliday(day, node.source);
       })) {
         const [node] = conditions;
-        const reason = conditions.length === 1 && node.condition === "curve_scheduler_weekday" ? "weekday"
-          : conditions.length === 1 && node.condition === "curve_scheduler_holiday" ? "holiday" : "condition";
+        const reason = conditions.length === 1 && node.enabled !== false && node.condition === "curve_scheduler_weekday" ? "weekday"
+          : conditions.length === 1 && node.enabled !== false && node.condition === "curve_scheduler_holiday" ? "holiday" : "condition";
         return { profileId: a.profile, reason };
       }
     }

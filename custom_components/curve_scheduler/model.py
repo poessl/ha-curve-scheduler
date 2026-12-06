@@ -566,7 +566,7 @@ def resolve_day(
                 and matches_condition(index)
             ):
                 reason = "condition"
-                if rules and len(rules) == 1:
+                if rules and len(rules) == 1 and rules[0].get("enabled") is not False:
                     reason = {
                         "curve_scheduler_weekday": REASON_WEEKDAY,
                         "curve_scheduler_holiday": REASON_HOLIDAY,
