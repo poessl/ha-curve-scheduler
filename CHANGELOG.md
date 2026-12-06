@@ -2,6 +2,12 @@
 
 <!-- Generated with git-cliff. Run scripts/changelog to update. -->
 
+## v0.2.6
+
+### Fixes
+
+- Hold interpolated output during activation delays
+
 ## v0.2.5
 
 ### Features
@@ -12,6 +18,10 @@
 ### Fixes
 
 - Observe activation changes between output ticks
+
+### Documentation
+
+- Refresh notes for v0.2.5
 
 ## v0.2.4
 
