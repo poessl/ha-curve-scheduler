@@ -13,13 +13,12 @@ export function instance(): InstanceData {
       max: 70,
       step: 0.5,
       unit: "°C",
-      holiday_source: null,
-      threshold: 0,
+        threshold: 0,
     },
     schedule: {
       activations: [
-        ...(["mon", "tue", "wed", "thu", "fri"] as const).map(day => ({ type: "weekday" as const, day, profile: "workday" })),
-        ...(["sat", "sun"] as const).map(day => ({ type: "weekday" as const, day, profile: "day_off" })),
+        ...(["mon", "tue", "wed", "thu", "fri"] as const).map(day => ({ conditions: [{ condition: "curve_scheduler.weekday", options: { days: [day] } }], profile: "workday" })),
+        ...(["sat", "sun"] as const).map(day => ({ conditions: [{ condition: "curve_scheduler.weekday", options: { days: [day] } }], profile: "day_off" })),
       ],
       profiles: {
         workday: {

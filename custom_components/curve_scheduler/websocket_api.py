@@ -6,7 +6,7 @@ clone requires admin rights, like creating an integration through setup.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Any
 
 from homeassistant.components import websocket_api
@@ -16,7 +16,6 @@ from homeassistant.util import dt as dt_util
 import probatio as vol
 
 from .const import DOMAIN
-from .holidays import HolidayProvider
 from .model import ScheduleValidationError, validate_schedule
 from .runtime import CurveSchedulerRuntime, RevisionConflictError
 
@@ -51,9 +50,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_save)
     websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_preview)
-    websocket_api.async_register_command(hass, ws_holidays)
     websocket_api.async_register_command(hass, ws_clone)
-    websocket_api.async_register_command(hass, ws_calendar)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/list"})
@@ -172,8 +169,6 @@ async def ws_preview(
                 msg["id"], {"ok": False, "errors": [i.as_dict() for i in issues]}
             )
             return
-    for provider in [runtime.holidays, *runtime.activation_holidays.values()]:
-        await provider.async_ensure(day - timedelta(days=2), day + timedelta(days=2))
     try:
         curve = await runtime.async_preview(day, schedule, msg["step_minutes"])
     except ScheduleValidationError as err:
@@ -183,37 +178,6 @@ async def ws_preview(
         return
     connection.send_result(
         msg["id"], {"ok": True, "date": day.isoformat(), "mode": runtime.mode, "curve": curve}
-    )
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/holidays",
-        vol.Required("entry_id"): str,
-        vol.Required("start"): str,
-        vol.Required("end"): str,
-        vol.Optional("source"): vol.Match(r"^(calendar|binary_sensor)\.[a-z0-9_]+$"),
-    }
-)
-@websocket_api.async_response
-async def ws_holidays(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
-) -> None:
-    """Return the days off reported by the holiday source in a date range."""
-    runtime = _runtime(hass, connection, msg)
-    if runtime is None:
-        return
-    try:
-        start = date.fromisoformat(msg["start"])
-        end = date.fromisoformat(msg["end"])
-    except ValueError:
-        connection.send_error(msg["id"], "invalid_format", "Invalid date")
-        return
-    provider = HolidayProvider(hass, msg["source"]) if "source" in msg else runtime.holidays
-    days = await provider.async_holidays(start, end)
-    connection.send_result(
-        msg["id"],
-        {"configured": provider.configured, "holidays": [d.isoformat() for d in days]},
     )
 
 
@@ -256,46 +220,3 @@ async def ws_clone(
             "config": entry.runtime_data.config_dict(),
         },
     )
-
-
-@websocket_api.websocket_command(
-    {
-        vol.Required("type"): f"{DOMAIN}/calendar",
-        vol.Required("entry_id"): str,
-        vol.Required("start"): str,
-        vol.Required("end"): str,
-        vol.Optional("schedule"): dict,
-    }
-)
-@websocket_api.async_response
-async def ws_calendar(
-    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
-) -> None:
-    """Resolve a calendar from saved or draft schedule using native conditions."""
-    runtime = _runtime(hass, connection, msg)
-    if runtime is None:
-        return
-    try:
-        start, end = date.fromisoformat(msg["start"]), date.fromisoformat(msg["end"])
-        if not 0 <= (end - start).days <= 61:
-            raise ValueError
-    except ValueError:
-        connection.send_error(msg["id"], "invalid_format", "Choose a date range of at most 62 days")
-        return
-    schedule = msg.get("schedule")
-    issues = (
-        validate_schedule(schedule, runtime.minimum, runtime.maximum, runtime.axis)
-        if schedule is not None
-        else []
-    )
-    if issues:
-        connection.send_result(msg["id"], {"ok": False, "errors": [i.as_dict() for i in issues]})
-        return
-    try:
-        days = await runtime.async_calendar(start, end, schedule)
-    except ScheduleValidationError as err:
-        connection.send_result(
-            msg["id"], {"ok": False, "errors": [i.as_dict() for i in err.issues]}
-        )
-        return
-    connection.send_result(msg["id"], {"ok": True, "days": days})

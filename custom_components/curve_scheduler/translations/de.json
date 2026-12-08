@@ -335,6 +335,33 @@
         "rgbww_cold_white": "Kaltweiß (RGBWW, 0–255)",
         "rgbww_warm_white": "Warmweiß (RGBWW, 0–255)"
       }
+    },
+    "days": {
+      "options": {
+        "mon": "Montag",
+        "tue": "Dienstag",
+        "wed": "Mittwoch",
+        "thu": "Donnerstag",
+        "fri": "Freitag",
+        "sat": "Samstag",
+        "sun": "Sonntag"
+      }
+    },
+    "months": {
+      "options": {
+        "1": "Januar",
+        "2": "Februar",
+        "3": "März",
+        "4": "April",
+        "5": "Mai",
+        "6": "Juni",
+        "7": "Juli",
+        "8": "August",
+        "9": "September",
+        "10": "Oktober",
+        "11": "November",
+        "12": "Dezember"
+      }
     }
   },
   "entity": {
@@ -531,6 +558,24 @@
     "anchor_collision": {
       "title": "Ankerpunkte überschneiden sich: {name}",
       "description": "Die Kurve ist nicht verfügbar und schreibt keine Zielwerte. Quelle oder Anker-/Partnerzuordnung im Kurveneditor korrigieren. Der Hinweis verschwindet automatisch. Details: {detail}"
+    }
+  },
+  "conditions": {
+    "weekday": {
+      "name": "Wochentag",
+      "fields": {
+        "days": {
+          "name": "Tage"
+        }
+      }
+    },
+    "month": {
+      "name": "Monat",
+      "fields": {
+        "months": {
+          "name": "Monate"
+        }
+      }
     }
   }
 }

@@ -26,7 +26,6 @@ from .const import (
     MINUTES_PER_DAY,
     MODE_AUTO,
     REASON_EXCEPTION,
-    REASON_HOLIDAY,
     REASON_WEEKDAY,
     TIME_GRID_MINUTES,
     WEEKDAYS,
@@ -316,6 +315,10 @@ def validate_schedule(
                     _issue(issues, "invalid_format", path)
                     continue
                 check_reference(activation.get("profile"), f"{path}.profile")
+                if "migration_review" in activation and not isinstance(
+                    activation["migration_review"], Mapping
+                ):
+                    _issue(issues, "invalid_format", f"{path}.migration_review")
                 delay = activation.get("delay", 0)
                 if type(delay) is not int or not 0 <= delay <= MAX_ACTIVATION_DELAY:
                     _issue(issues, "invalid_format", f"{path}.delay")
@@ -323,8 +326,8 @@ def validate_schedule(
                     conditions = activation["conditions"]
                     if (
                         not isinstance(conditions, list)
-                        or not conditions
-                        or any(not isinstance(node, Mapping) for node in conditions)
+                        or (not conditions and "migration_review" not in activation)
+                        or any(not isinstance(node, (Mapping, str)) for node in conditions)
                     ):
                         _issue(issues, "invalid_format", f"{path}.conditions")
                 elif activation.get("type") == "weekday":
@@ -503,6 +506,11 @@ def normalize_schedule(data: Mapping[str, Any]) -> dict[str, Any]:
                         "profile": a["profile"],
                         **({"delay": a["delay"]} if a.get("delay") else {}),
                         **(
+                            {"migration_review": deepcopy(a["migration_review"])}
+                            if "migration_review" in a
+                            else {}
+                        ),
+                        **(
                             {"conditions": deepcopy(a["conditions"])}
                             if "conditions" in a
                             else _legacy_activation_fields(a)
@@ -544,45 +552,32 @@ class DayProfile:
 def resolve_day(
     data: Mapping[str, Any],
     day: date,
-    is_holiday: Callable[..., bool],
     matches_condition: Callable[[int], bool] | None = None,
 ) -> DayProfile:
-    """Resolve the automatic profile of a day (without manual override).
-
-    Priority: exception > first matching activation > first plan.
-    Legacy schedules retain holiday > weekday resolution.
-    """
+    """Resolve exceptions, the first Core activation match, and fallback."""
     iso = day.isoformat()
     for exception in data.get("exceptions", []):
         if exception["from"] <= iso <= exception["to"]:
             return DayProfile(exception["profile"], REASON_EXCEPTION)
     if "activations" in data:
         for index, activation in enumerate(data["activations"]):
-            kind = activation.get("type")
-            rules = activation.get("conditions")
             if (
-                (rules is not None or kind == "condition")
-                and matches_condition is not None
-                and matches_condition(index)
+                "migration_review" in activation
+                or not matches_condition
+                or not matches_condition(index)
             ):
-                reason = "condition"
-                if rules and len(rules) == 1 and rules[0].get("enabled") is not False:
-                    reason = {
-                        "curve_scheduler_weekday": REASON_WEEKDAY,
-                        "curve_scheduler_holiday": REASON_HOLIDAY,
-                    }.get(rules[0].get("condition"), reason)
-                return DayProfile(activation["profile"], reason, index)
-            if rules is not None:
                 continue
-            if kind == "weekday" and WEEKDAYS[day.weekday()] in activation.get(
-                "days", [activation.get("day")]
+            rules = activation.get("conditions", [])
+            reason = "condition"
+            if (
+                len(rules) == 1
+                and isinstance(rules[0], Mapping)
+                and rules[0].get("enabled") is not False
+                and rules[0].get("condition") == "curve_scheduler.weekday"
             ):
-                return DayProfile(activation["profile"], REASON_WEEKDAY, index)
-            if kind == "holiday" and is_holiday(day, activation["source"]):
-                return DayProfile(activation["profile"], REASON_HOLIDAY, index)
+                reason = REASON_WEEKDAY
+            return DayProfile(activation["profile"], reason, index)
         return DayProfile(data["fallback_profile"], "fallback")
-    if is_holiday(day):
-        return DayProfile(data["holiday_profile"], REASON_HOLIDAY)
     return DayProfile(data["week"][WEEKDAYS[day.weekday()]], REASON_WEEKDAY)
 
 

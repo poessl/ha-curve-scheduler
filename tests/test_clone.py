@@ -161,7 +161,7 @@ async def test_clone_preserves_conditions_and_plan_offset_flags(hass: HomeAssist
     )
     await hass.async_block_till_done()
     cloned = result["result"].runtime_data
-    assert cloned.data["activations"] == schedule["activations"]
+    assert cloned.data["activations"] == runtime.data["activations"]
     assert cloned.data["profiles"]["day_off"]["apply_offset"] is False
     assert cloned.data["profiles"]["day_off"]["apply_target"] is False
     assert cloned.offset == 3

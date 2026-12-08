@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import Lock
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -25,14 +26,11 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.condition import ConditionChecker
 from homeassistant.helpers.event import (
-    TrackTemplate,
-    TrackTemplateResult,
     async_track_point_in_time,
     async_track_point_in_utc_time,
     async_track_state_change_event,
-    async_track_template_result,
-    async_track_time_change,
 )
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
@@ -40,7 +38,9 @@ from homeassistant.util import dt as dt_util
 from .anchors import resolve_positions, source_coordinate
 from .axis import axis_config, default_curve, evaluate_curve, input_value
 from .cadence import next_tick, tick_settings
-from .conditions import ScheduleCondition, async_compile_schedule_condition
+from .condition import DATE_VARIABLE
+from .condition_poll import track_poll
+from .conditions import async_compile_condition, migrate_activation
 from .const import (
     CONF_HOLIDAY_SOURCE,
     CONF_INITIAL_SCHEDULE,
@@ -61,7 +61,6 @@ from .const import (
     MINUTES_PER_DAY,
     REASON_OVERRIDE,
 )
-from .holidays import HolidayProvider
 from .interpolation import (
     build_timeline,
     clamp,
@@ -129,16 +128,12 @@ class CurveSchedulerRuntime:
         self.entry = entry
         self.store = store
         self.data: dict[str, Any] = {}
-        self.holidays = HolidayProvider(hass, self.holiday_source)
-        self.activation_holidays: dict[str, HolidayProvider] = {}
         self._activation_unsub: CALLBACK_TYPE | None = None
         self._condition_unsubs: list[CALLBACK_TYPE] = []
-        self._conditions: dict[int, ScheduleCondition] = {}
-        self._condition_entities: set[str] = set()
+        self._condition_update_pending = False
+        self._save_lock = Lock()
+        self._conditions: dict[int, ConditionChecker] = {}
         self._active_profile: DayProfile | None = None
-        self._live_timeline: dict[date, DayProfile] = {}
-        self._pending_activation: tuple[int, datetime] | None = None
-        self._delay_unsub: CALLBACK_TYPE | None = None
         self.current: ComputedValue | None = None
         self.last_written: float | None = None
         self._write_contexts: deque[str] = deque(maxlen=64)
@@ -207,11 +202,6 @@ class CurveSchedulerRuntime:
         return self.options.get(CONF_UNIT) or None
 
     @property
-    def holiday_source(self) -> str | None:
-        """Return the holiday source entity id."""
-        return self.options.get(CONF_HOLIDAY_SOURCE) or None
-
-    @property
     def enabled(self) -> bool:
         """Return whether writing is enabled."""
         return bool(self.data.get("enabled", True))
@@ -249,7 +239,6 @@ class CurveSchedulerRuntime:
             "max": self.maximum,
             "step": self.step,
             "unit": self.unit,
-            "holiday_source": self.holiday_source,
             "threshold": self.threshold,
         }
 
@@ -284,20 +273,7 @@ class CurveSchedulerRuntime:
         if self.axis["source"] != "time_of_day" and "curve" not in self.data:
             self.data["curve"] = default_curve(self.axis, self.minimum, self.maximum)
             await self.store.async_save(self.data)
-        if "activations" not in self.data:
-            self.data["activations"] = [
-                {"type": "weekday", "days": [day], "profile": profile}
-                for day, profile in self.data["week"].items()
-            ]
-            if self.holiday_source:
-                self.data["activations"].insert(
-                    0,
-                    {
-                        "type": "holiday",
-                        "source": self.holiday_source,
-                        "profile": self.data["holiday_profile"],
-                    },
-                )
+        self._migrate_activations(self.data)
         if self.axis["source"] != "time_of_day":
             for profile in self.data["profiles"].values():
                 profile.setdefault("curve", copy.deepcopy(self.data["curve"]))
@@ -311,7 +287,7 @@ class CurveSchedulerRuntime:
                     if key != CONF_INITIAL_SCHEDULE
                 },
             )
-        await self._async_prepare_conditions(self.data)
+        await self._async_prepare_conditions(self.data, track=True)
         self._sync_activation_sources()
         issues = validate_schedule(self.data, -math.inf, math.inf, self.axis)
         if issues:
@@ -321,70 +297,102 @@ class CurveSchedulerRuntime:
                 ", ".join(f"{i.path}: {i.code}" for i in issues),
             )
 
-    async def _async_prepare_conditions(self, data: dict[str, Any]) -> None:
-        compiled: dict[int, ScheduleCondition] = {}
-        entities: set[str] = set()
+    def _migrate_activations(self, data: dict[str, Any]) -> None:
+        if "activations" not in data:
+            data["activations"] = [
+                {"type": "weekday", "days": [day], "profile": profile}
+                for day, profile in data["week"].items()
+            ]
+            if holiday_source := self.options.get(CONF_HOLIDAY_SOURCE):
+                data["activations"].insert(
+                    0,
+                    {
+                        "type": "holiday",
+                        "source": holiday_source,
+                        "profile": data["holiday_profile"],
+                    },
+                )
+        data["activations"] = [migrate_activation(a) for a in data["activations"]]
+
+    async def _async_prepare_conditions(self, data: dict[str, Any], *, track: bool = False) -> None:
+        compiled: dict[int, ConditionChecker] = {}
+        unsubs: list[CALLBACK_TYPE] = []
+
+        @callback
+        def changed() -> None:
+            if self._conditions is compiled:
+                self._async_condition_changed()
+
         try:
             for index, activation in enumerate(data.get("activations", [])):
-                if "conditions" in activation or activation.get("type") == "condition":
-                    field = "conditions" if "conditions" in activation else "condition"
-                    config = (
-                        {"condition": "and", "conditions": activation["conditions"]}
-                        if field == "conditions"
-                        else activation["condition"]
-                    )
-                    checker, dependencies = await async_compile_schedule_condition(
-                        self.hass, config
-                    )
-                    compiled[index] = checker
-                    entities.update(dependencies)
-        except Exception as err:
+                if "migration_review" in activation:
+                    continue
+                rules = activation["conditions"]
+                compiled[index] = checker = await async_compile_condition(
+                    self.hass, {"condition": "and", "conditions": rules}
+                )
+                if track:
+                    unsubs.append(await checker.async_track_changes(changed))
+        except BaseException as err:
+            for unsub in unsubs:
+                unsub()
             for checker in compiled.values():
                 checker.async_unload()
-            raise ScheduleValidationError(
-                [
-                    ValidationIssue(
-                        "invalid_condition", f"activations.{index}.{field}", {"detail": str(err)}
-                    )
-                ]
-            ) from err
+            if isinstance(err, Exception):
+                raise ScheduleValidationError(
+                    [
+                        ValidationIssue(
+                            "invalid_condition",
+                            f"activations.{index}.conditions",
+                            {"detail": str(err)},
+                        )
+                    ]
+                ) from err
+            raise
+        if track:
+            self._clear_condition_listeners()
         for checker in self._conditions.values():
             checker.async_unload()
         self._conditions = compiled
-        self._condition_entities = entities
+        if track:
+            self._condition_unsubs = unsubs
+            polling = [index for index, checker in compiled.items() if checker.needs_polling]
+            if polling:
+
+                def results() -> tuple[bool, ...]:
+                    return tuple(
+                        self._matches_condition(index, day)
+                        for day in timeline_days(dt_util.now().date())
+                        for index in polling
+                    )
+
+                previous = results()
+
+                @callback
+                def poll() -> None:
+                    nonlocal previous
+                    current = results()
+                    if current != previous:
+                        previous = current
+                        self._async_condition_changed()
+
+                self._condition_unsubs.append(track_poll(self.hass, poll))
 
     def _matches_condition(self, index: int, day: date | None = None) -> bool:
         checker = self._conditions.get(index)
         try:
-            return checker is not None and checker.matches(
-                day or dt_util.now().date(), self._is_holiday
+            return (
+                checker is not None
+                and checker.async_check(variables={DATE_VARIABLE: day or dt_util.now().date()})
+                is True
             )
         except HomeAssistantError:
             return False
 
-    def _activation_holiday_sources(self) -> set[str]:
-        sources = {
-            a["source"]
-            for a in self.data.get("activations", [])
-            if a.get("type") == "holiday" and "conditions" not in a
-        }
-        sources.update(
-            rule["source"]
-            for compiled in self._conditions.values()
-            for rule in compiled.date_rules.values()
-            if rule["condition"] == "curve_scheduler_holiday"
-        )
-        return sources
-
     def _sync_activation_sources(self) -> None:
-        sources = self._activation_holiday_sources()
-        self.activation_holidays = {
-            source: self.activation_holidays.get(source) or HolidayProvider(self.hass, source)
-            for source in sources
-        }
+        sources: set[str] = set()
         if self._activation_unsub:
             self._activation_unsub()
-        sources |= self._condition_entities
         if self.axis["source"] in ("time_of_day", "day_of_week"):
             collection = "points" if self.axis["source"] == "time_of_day" else "curve"
             sources.update(
@@ -395,55 +403,26 @@ class CurveSchedulerRuntime:
             )
         self._activation_unsub = (
             async_track_state_change_event(
-                self.hass, list(sources), self._async_holiday_source_changed
+                self.hass, list(sources), self._async_anchor_source_changed
             )
             if sources
             else None
         )
-        self._clear_condition_listeners()
-        clock_times = {
-            cutoff for compiled in self._conditions.values() for cutoff in compiled.clock_times
-        }
-        if any(activation.get("delay") for activation in self.data.get("activations", [])):
-            clock_times.add(time())
-        self._condition_unsubs.extend(
-            async_track_time_change(
-                self.hass,
-                self._async_condition_time_changed,
-                hour=cutoff.hour,
-                minute=cutoff.minute,
-                second=cutoff.second,
-            )
-            for cutoff in sorted(clock_times)
-        )
-        templates = {
-            template for compiled in self._conditions.values() for template in compiled.templates
-        }
-        if templates:
-            tracker = async_track_template_result(
-                self.hass,
-                [TrackTemplate(template, None) for template in templates],
-                self._async_condition_template_changed,
-            )
-            self._condition_unsubs.append(tracker.async_remove)
 
     def _clear_condition_listeners(self) -> None:
         for unsub in self._condition_unsubs:
             unsub()
         self._condition_unsubs.clear()
 
-    async def _async_condition_time_changed(self, _now: datetime) -> None:
-        await self.async_update(force=True)
-
     @callback
-    def _async_condition_template_changed(
-        self, _event: Event[EventStateChangedData] | None, _results: list[TrackTemplateResult]
-    ) -> None:
-        self.hass.async_create_task(self.async_update(force=True))
+    def _async_condition_changed(self) -> None:
+        if not self._stopped and not self._condition_update_pending:
+            self._condition_update_pending = True
+            self.hass.async_create_task(self._async_update_conditions())
 
-    def _is_holiday(self, day: date, source: str | None = None) -> bool:
-        provider = self.activation_holidays.get(source) if source else self.holidays
-        return provider.is_holiday(day) if provider else False
+    async def _async_update_conditions(self) -> None:
+        self._condition_update_pending = False
+        await self.async_update(force=True)
 
     async def async_start(self) -> None:
         """Set up listeners and timers."""
@@ -452,12 +431,6 @@ class CurveSchedulerRuntime:
         if self.target:
             self._unsubs.append(
                 async_track_state_change_event(self.hass, [self.target], self._async_target_changed)
-            )
-        if self.holiday_source and "activations" not in self.data:
-            self._unsubs.append(
-                async_track_state_change_event(
-                    self.hass, [self.holiday_source], self._async_holiday_source_changed
-                )
             )
         if self.axis["source"] == "sensor" and self.axis["input_entity"]:
             self._unsubs.append(
@@ -475,17 +448,16 @@ class CurveSchedulerRuntime:
         """Remove listeners and timers."""
         ir.async_delete_issue(self.hass, "curve_scheduler", f"anchors_{self.entry.entry_id}")
         self._stopped = True
-        self._cancel_activation_delay()
         if self._tick_unsub:
             self._tick_unsub()
             self._tick_unsub = None
+        self._clear_condition_listeners()
         for checker in self._conditions.values():
             checker.async_unload()
         self._conditions.clear()
         if self._activation_unsub:
             self._activation_unsub()
             self._activation_unsub = None
-        self._clear_condition_listeners()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -567,12 +539,7 @@ class CurveSchedulerRuntime:
             self._notify()
 
     @callback
-    def _async_holiday_source_changed(self, event: Event[EventStateChangedData]) -> None:
-        source = event.data["entity_id"]
-        if self.holidays.entity_id == source:
-            self.holidays.clear()
-        if (provider := self.activation_holidays.get(source)) is not None:
-            provider.clear()
+    def _async_anchor_source_changed(self, _event: Event[EventStateChangedData]) -> None:
         self.hass.async_create_task(self.async_update(force=True))
 
     # ------------------------------------------------------------------
@@ -618,9 +585,7 @@ class CurveSchedulerRuntime:
         override = self.active_override(at)
         if override is not None:
             return DayProfile(override, REASON_OVERRIDE)
-        return resolve_day(
-            self.data, day, self._is_holiday, lambda index: self._matches_condition(index, day)
-        )
+        return resolve_day(self.data, day, lambda index: self._matches_condition(index, day))
 
     def timeline_profiles(
         self, at: datetime, selected: DayProfile | None = None
@@ -628,19 +593,6 @@ class CurveSchedulerRuntime:
         """Return the profiles of the five timeline days around ``at``."""
         local = dt_util.as_local(at)
         today = local.date()
-        if selected is not None and self._pending_activation is not None:
-            # Neighboring days contribute to today's interpolation and live graph.
-            # Keep their committed plans until the pending activation takes effect.
-            return [
-                (
-                    day,
-                    previous
-                    if (previous := self._live_timeline.get(day))
-                    and previous.profile_id in self.data["profiles"]
-                    else selected,
-                )
-                for day in timeline_days(today)
-            ]
         return [
             (day, selected if day == today and selected else self.day_profile(day, local))
             for day in timeline_days(today)
@@ -765,101 +717,29 @@ class CurveSchedulerRuntime:
         return ComputedValue(raw, value, today.profile_id, today.reason, next_time, next_value, x)
 
     def _compute(self, now: datetime) -> ComputedValue:
-        self._active_profile = self._select_live_profile(dt_util.as_local(now))
-        if self._pending_activation is None:
-            self._live_timeline = dict(self.timeline_profiles(now, self._active_profile))
+        local = dt_util.as_local(now)
+        self._active_profile = self.day_profile(local.date(), local)
         self.current = self.compute_at(now, self._active_profile)
         return self.current
-
-    def _cancel_activation_delay(self) -> None:
-        self._pending_activation = None
-        if self._delay_unsub:
-            self._delay_unsub()
-            self._delay_unsub = None
-
-    def _select_live_profile(self, now: datetime) -> DayProfile:
-        selected = self.day_profile(now.date(), now)
-        index = selected.activation_index
-        active = self._active_profile
-        if index is None or (active and active.activation_index == index):
-            self._cancel_activation_delay()
-            return selected
-        delay = self.data["activations"][index].get("delay", 0)
-        if not delay:
-            self._cancel_activation_delay()
-            return selected
-
-        utc_now = dt_util.as_utc(now)
-        if self._pending_activation and self._pending_activation[0] == index:
-            if utc_now >= self._pending_activation[1]:
-                self._cancel_activation_delay()
-                return selected
-        else:
-            self._cancel_activation_delay()
-            deadline = utc_now + timedelta(seconds=delay)
-            self._pending_activation = (index, deadline)
-            self._delay_unsub = async_track_point_in_utc_time(
-                self.hass, self._async_activation_delay_elapsed, deadline
-            )
-        if active and active.profile_id in self.data["profiles"]:
-            return active
-        return DayProfile(self.data["fallback_profile"], "fallback")
-
-    @callback
-    def _async_activation_delay_elapsed(self, deadline: datetime) -> None:
-        if not self._pending_activation or self._pending_activation[1] != deadline:
-            return
-        self._delay_unsub = None
-        self.hass.async_create_task(self.async_update(force=True))
 
     async def async_preview(
         self, day: date, schedule: dict[str, Any] | None, step_minutes: int
     ) -> list[list[float]]:
         """Evaluate unsaved conditions without replacing live runtime checkers."""
-        async with self._preview_context(schedule, day, day) as preview:
+        async with self._preview_context(schedule) as preview:
             return preview.preview(day, None, step_minutes)
-
-    async def async_calendar(
-        self, start: date, end: date, schedule: dict[str, Any] | None
-    ) -> list[dict[str, str]]:
-        """Resolve automatic plans with the same evaluator as live scheduling."""
-        async with self._preview_context(schedule, start, end) as preview:
-            result = []
-            for offset in range((end - start).days + 1):
-                day = start + timedelta(days=offset)
-                selected = resolve_day(
-                    preview.data,
-                    day,
-                    preview._is_holiday,
-                    partial(preview._matches_condition, day=day),
-                )
-                result.append(
-                    {
-                        "date": day.isoformat(),
-                        "profile_id": selected.profile_id,
-                        "reason": selected.reason,
-                    }
-                )
-            return result
 
     @asynccontextmanager
     async def _preview_context(
-        self, schedule: dict[str, Any] | None, start: date, end: date
+        self, schedule: dict[str, Any] | None
     ) -> AsyncIterator[CurveSchedulerRuntime]:
-        """Prepare isolated conditions and date sources for both preview views."""
+        """Prepare isolated conditions for the curve preview."""
         preview = copy.copy(self)
         preview.data = {**self.data, **(schedule or {})}
+        self._migrate_activations(preview.data)
         preview._conditions = {}
-        preview._condition_entities = set()
         try:
             await preview._async_prepare_conditions(preview.data)
-            preview.activation_holidays = {
-                source: HolidayProvider(self.hass, source)
-                for source in preview._activation_holiday_sources()
-            }
-            for provider in preview.activation_holidays.values():
-                await provider.async_ensure(start - timedelta(days=2), end + timedelta(days=2))
-            await preview.holidays.async_ensure(start - timedelta(days=2), end + timedelta(days=2))
             yield preview
         finally:
             for checker in preview._conditions.values():
@@ -888,7 +768,6 @@ class CurveSchedulerRuntime:
                                 or resolve_day(
                                     data,
                                     day,
-                                    self._is_holiday,
                                     lambda index: self._matches_condition(index, day),
                                 ).profile_id
                             )
@@ -908,7 +787,6 @@ class CurveSchedulerRuntime:
                 profile_id = resolve_day(
                     data,
                     current_day,
-                    self._is_holiday,
                     partial(self._matches_condition, day=current_day),
                 ).profile_id
             profiles.append(self.resolved_profile(profile_id))
@@ -942,12 +820,6 @@ class CurveSchedulerRuntime:
             return
         now = dt_util.now()
         await self._async_expire_override(now)
-        for provider in [self.holidays, *self.activation_holidays.values()]:
-            if provider.is_stale(now):
-                provider.clear()
-            await provider.async_ensure(
-                now.date() - timedelta(days=2), now.date() + timedelta(days=3)
-            )
         self._log_anchor_sources()
         if self._stopped:
             return
@@ -1078,6 +950,10 @@ class CurveSchedulerRuntime:
 
     async def async_save_schedule(self, schedule: Any, revision: int | None) -> int:
         """Validate and store new schedule data from the editor."""
+        async with self._save_lock:
+            return await self._async_save_schedule(schedule, revision)
+
+    async def _async_save_schedule(self, schedule: Any, revision: int | None) -> int:
         if revision is not None and revision != self.revision:
             raise RevisionConflictError(self.revision)
         issues = validate_update(self.data, schedule, self.minimum, self.maximum, self.axis)
@@ -1087,12 +963,8 @@ class CurveSchedulerRuntime:
         if "profile_order" in self.data and "profile_order" not in normalized:
             order = dict.fromkeys([*self.data["profile_order"], *normalized["profiles"]])
             normalized["profile_order"] = [key for key in order if key in normalized["profiles"]]
-        await self._async_prepare_conditions(normalized)
-        if normalized.get("activations") != self.data.get("activations"):
-            self._cancel_activation_delay()
-            if self._active_profile:
-                active = self._active_profile
-                self._active_profile = DayProfile(active.profile_id, active.reason)
+        self._migrate_activations(normalized)
+        await self._async_prepare_conditions(normalized, track=True)
         self.data.update(normalized)
         self._sync_activation_sources()
         self.data["revision"] = self.revision + 1
@@ -1239,10 +1111,7 @@ class CurveSchedulerRuntime:
         """Return the live state for the card."""
         now = dt_util.now()
         current = self.current or self.compute_at(now)
-        in_one_hour = self.compute_at(
-            now + timedelta(hours=1),
-            self._active_profile if self._pending_activation else None,
-        )
+        in_one_hour = self.compute_at(now + timedelta(hours=1))
         profiles = self.timeline_profiles(now, self._active_profile)
         return {
             "resolved_profiles": self.resolved_profiles(),

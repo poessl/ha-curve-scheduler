@@ -64,7 +64,7 @@ async def test_full_flow(hass: HomeAssistant, target: str) -> None:
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Zirkulation"
     assert result["data"] == {"name": "Zirkulation", CONF_TARGET: target}
-    assert result["options"][CONF_HOLIDAY_SOURCE] is None
+    assert CONF_HOLIDAY_SOURCE not in result["options"]
     assert result["options"][CONF_TICK_VALUE] == 300
     assert result["options"][CONF_TICK_UNIT] == "seconds"
     await hass.async_block_till_done()

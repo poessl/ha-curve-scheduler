@@ -11,6 +11,7 @@ export interface HassConnection {
 
 /** The subset of the Home Assistant frontend object used by the card. */
 export interface HomeAssistant {
+  loadFragmentTranslation?(fragment: string): Promise<unknown>;
   callWS<T>(message: Record<string, unknown>): Promise<T>;
   callService(
     domain: string,
@@ -60,15 +61,6 @@ export const subscribeInstance = (
     type: "curve_scheduler/subscribe",
     entry_id: entryId,
   });
-
-export const fetchHolidays = (
-  hass: HomeAssistant,
-  entryId: string,
-  start: string,
-  end: string,
-  source?: string,
-): Promise<{ configured: boolean; holidays: string[] }> =>
-  hass.callWS({ type: "curve_scheduler/holidays", entry_id: entryId, start, end, ...(source ? { source } : {}) });
 
 export const setMode = (
   hass: HomeAssistant,

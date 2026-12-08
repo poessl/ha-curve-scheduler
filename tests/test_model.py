@@ -171,21 +171,11 @@ def test_priority(schedule: dict) -> None:
         "points": [{"t": "00:00", "v": 30}],
     }
     schedule["exceptions"] = [{"from": "2026-12-24", "to": "2027-01-06", "profile": "vacation"}]
-    holidays = {date(2026, 12, 25), date(2026, 11, 1)}
-
-    def is_holiday(day: date) -> bool:
-        return day in holidays
-
     # Thursday -> weekday profile
-    assert resolve_day(schedule, date(2026, 10, 29), is_holiday) == DayProfile("workday", "weekday")
+    assert resolve_day(schedule, date(2026, 10, 29)) == DayProfile("workday", "weekday")
     # Saturday -> weekend
-    assert resolve_day(schedule, date(2026, 10, 31), is_holiday).profile_id == "day_off"
-    # Holiday on a Sunday
-    assert resolve_day(schedule, date(2026, 11, 1), is_holiday).reason == "holiday"
-    # Exception beats holiday
-    assert resolve_day(schedule, date(2026, 12, 25), is_holiday) == DayProfile(
-        "vacation", "exception"
-    )
+    assert resolve_day(schedule, date(2026, 10, 31)).profile_id == "day_off"
+    assert resolve_day(schedule, date(2026, 12, 25)) == DayProfile("vacation", "exception")
     # Inclusive end
-    assert resolve_day(schedule, date(2027, 1, 6), is_holiday).profile_id == "vacation"
-    assert resolve_day(schedule, date(2027, 1, 7), is_holiday).profile_id == "workday"
+    assert resolve_day(schedule, date(2027, 1, 6)).profile_id == "vacation"
+    assert resolve_day(schedule, date(2027, 1, 7)).profile_id == "workday"

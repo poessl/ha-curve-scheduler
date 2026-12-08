@@ -8,7 +8,7 @@ from typing import Any
 
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.const import STATE_UNAVAILABLE
-from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.util import dt as dt_util
 import pytest
 from pytest_homeassistant.common import (
@@ -326,61 +326,6 @@ async def test_loads_from_storage(
     await setup_entry(hass, entry)
     assert target_value(hass) == 33
     assert entry.runtime_data.data["enabled"] is True
-
-
-async def test_holiday_from_workday_sensor(
-    hass: HomeAssistant, berlin: None, target: str, freezer: FrozenDateTimeFactory
-) -> None:
-    freezer.move_to(THURSDAY_NOON)
-    hass.states.async_set("binary_sensor.workday", "on")
-    entry = await setup_entry(hass, make_entry(holiday_source="binary_sensor.workday"))
-    assert target_value(hass) == 45
-    hass.states.async_set("binary_sensor.workday", "off")
-    await hass.async_block_till_done()
-    assert target_value(hass) == 60
-    assert hass.states.get("sensor.zirkulation_setpoint").attributes["reason"] == "holiday"
-
-    # Exceptions beat holidays.
-    runtime = entry.runtime_data
-    schedule = runtime.schedule_dict()
-    schedule["exceptions"] = [{"from": "2026-10-29", "to": "2026-10-29", "profile": "workday"}]
-    await runtime.async_save_schedule(schedule, runtime.revision)
-    assert target_value(hass) == 45
-    assert hass.states.get("sensor.zirkulation_setpoint").attributes["reason"] == "exception"
-
-
-async def test_holiday_from_calendar(
-    hass: HomeAssistant, berlin: None, target: str, freezer: FrozenDateTimeFactory
-) -> None:
-    freezer.move_to(THURSDAY_NOON)
-    hass.states.async_set("calendar.feiertage", "off")
-    requests: list[dict[str, Any]] = []
-
-    async def get_events(call: ServiceCall) -> dict[str, Any]:
-        requests.append(dict(call.data))
-        return {
-            "calendar.feiertage": {
-                "events": [
-                    {"start": "2026-10-29", "end": "2026-10-30", "summary": "Feiertag"},
-                    {
-                        "start": "2026-10-31T10:00:00+01:00",
-                        "end": "2026-10-31T12:00:00+01:00",
-                        "summary": "Timed",
-                    },
-                ]
-            }
-        }
-
-    hass.services.async_register(
-        "calendar", "get_events", get_events, supports_response=SupportsResponse.ONLY
-    )
-    entry = await setup_entry(hass, make_entry(holiday_source="calendar.feiertage"))
-    assert requests
-    assert target_value(hass) == 60
-    holidays = await entry.runtime_data.holidays.async_holidays(
-        date(2026, 10, 28), date(2026, 11, 1)
-    )
-    assert holidays == [date(2026, 10, 29), date(2026, 10, 31)]
 
 
 async def test_climate_target(

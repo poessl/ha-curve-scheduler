@@ -24,7 +24,6 @@ from .cadence import tick_settings
 from .const import (
     AXIS_SOURCES,
     CONF_AXIS,
-    CONF_HOLIDAY_SOURCE,
     CONF_INITIAL_SCHEDULE,
     CONF_INPUT,
     CONF_INTERPOLATION,
@@ -338,7 +337,6 @@ def clean_settings(user_input: dict[str, Any]) -> dict[str, Any]:
         for key in (CONF_INPUT, CONF_X_MIN, CONF_X_MAX, CONF_X_STEP, CONF_X_WRAP):
             result.pop(key, None)
     result[CONF_UNIT] = (result.get(CONF_UNIT) or "").strip()
-    result[CONF_HOLIDAY_SOURCE] = result.get(CONF_HOLIDAY_SOURCE) or None
     return result
 
 

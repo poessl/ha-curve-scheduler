@@ -70,6 +70,9 @@ async def test_only_next_tick_is_scheduled_and_unload_cancels_it(
     ) as timer:
         entry = await setup_entry(hass, make_entry("", output_tick=2, output_tick_unit=unit))
         runtime = entry.runtime_data
+        schedule = runtime.schedule_dict()
+        schedule["activations"] = []
+        await runtime.async_save_schedule(schedule, runtime.revision)
         assert timer.call_count == 1
         first_due = timer.call_args.args[2]
         subscriptions = len(runtime._unsubs)

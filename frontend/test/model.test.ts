@@ -3,7 +3,6 @@ import {
   addDays,
   newProfileId,
   profileUsages,
-  resolveDay,
   suggestFreeTime,
   validateSchedule,
   weekdayOf,
@@ -124,24 +123,6 @@ describe("validation (same codes as the backend)", () => {
 });
 
 describe("day resolution", () => {
-  it("applies exception > holiday > weekday", () => {
-    const data = schedule();
-    data.profiles.vacation = { name: "Urlaub", color: "#2980b9", points: [{ t: "00:00", v: 30 }] };
-    data.exceptions = [{ from: "2026-12-24", to: "2027-01-06", profile: "vacation" }];
-    const holidays = new Set(["2026-12-25", "2026-11-01", "2026-10-29"]);
-    const isHoliday = (day: string) => holidays.has(day);
-    expect(resolveDay(data, "2026-10-28", isHoliday)).toEqual({
-      profileId: "workday",
-      reason: "weekday",
-    });
-    expect(resolveDay(data, "2026-10-29", isHoliday).reason).toBe("holiday");
-    expect(resolveDay(data, "2026-10-31", isHoliday).profileId).toBe("day_off");
-    expect(resolveDay(data, "2026-12-25", isHoliday)).toEqual({
-      profileId: "vacation",
-      reason: "exception",
-    });
-  });
-
   it("date helpers", () => {
     expect(weekdayOf("2026-10-31")).toBe("sat");
     expect(weekdayOf("2026-10-26")).toBe("mon");
@@ -169,15 +150,10 @@ describe("helpers", () => {
   });
 });
 
-it("matches any selected weekday and rejects empty, duplicate or unknown selections", () => {
+it("requires conditions for active rules and allows empty rules pending review", () => {
   const data = schedule();
-  data.activations = [{ type: "weekday", days: ["mon", "wed", "fri"], profile: "day_off" }];
+  data.activations = [{ conditions: [], profile: "day_off" }];
+  expect(validateSchedule(data, 20, 70).some(issue => issue.path === "activations.0.conditions")).toBe(true);
+  data.activations[0].migration_review = { type: "holiday", source: "calendar.holidays" };
   expect(validateSchedule(data, 20, 70)).toEqual([]);
-  expect(resolveDay(data, "2026-11-23", () => false).profileId).toBe("day_off");
-  expect(resolveDay(data, "2026-11-24", () => false).profileId).toBe("workday");
-  expect(resolveDay(data, "2026-11-25", () => false).profileId).toBe("day_off");
-  for (const days of [[], ["mon", "mon"], ["bad"]]) {
-    data.activations[0].days = days as typeof data.activations[0]["days"];
-    expect(validateSchedule(data, 20, 70).some(issue => issue.path === "activations.0")).toBe(true);
-  }
 });

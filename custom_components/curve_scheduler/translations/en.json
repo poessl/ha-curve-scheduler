@@ -335,6 +335,33 @@
         "rgbww_cold_white": "Cold white (RGBWW, 0–255)",
         "rgbww_warm_white": "Warm white (RGBWW, 0–255)"
       }
+    },
+    "days": {
+      "options": {
+        "mon": "Monday",
+        "tue": "Tuesday",
+        "wed": "Wednesday",
+        "thu": "Thursday",
+        "fri": "Friday",
+        "sat": "Saturday",
+        "sun": "Sunday"
+      }
+    },
+    "months": {
+      "options": {
+        "1": "January",
+        "2": "February",
+        "3": "March",
+        "4": "April",
+        "5": "May",
+        "6": "June",
+        "7": "July",
+        "8": "August",
+        "9": "September",
+        "10": "October",
+        "11": "November",
+        "12": "December"
+      }
     }
   },
   "entity": {
@@ -531,6 +558,24 @@
     "anchor_collision": {
       "title": "Anchor points collide: {name}",
       "description": "The curve is unavailable and target writes are stopped. Correct the source value or anchor/partner assignments in the curve editor. This issue clears automatically. Details: {detail}"
+    }
+  },
+  "conditions": {
+    "weekday": {
+      "name": "Day of week",
+      "fields": {
+        "days": {
+          "name": "Days"
+        }
+      }
+    },
+    "month": {
+      "name": "Month of year",
+      "fields": {
+        "months": {
+          "name": "Months"
+        }
+      }
     }
   }
 }

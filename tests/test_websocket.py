@@ -179,19 +179,6 @@ async def test_preview(hass: HomeAssistant, entry: Any, client: Any) -> None:
     assert result["ok"] is False
 
 
-async def test_holidays_without_source(hass: HomeAssistant, entry: Any, client: Any) -> None:
-    await client.send_json_auto_id(
-        {
-            "type": "curve_scheduler/holidays",
-            "entry_id": entry.entry_id,
-            "start": "2026-10-01",
-            "end": "2026-10-31",
-        }
-    )
-    result = (await client.receive_json())["result"]
-    assert result == {"configured": False, "holidays": []}
-
-
 async def test_non_admin_can_call_services(hass: HomeAssistant, entry: Any, client: Any) -> None:
     await client.send_json_auto_id(
         {
@@ -300,7 +287,9 @@ async def test_conditions_and_plan_offset_roundtrip(
     assert response["result"]["ok"]
     await client.send_json_auto_id({"type": "curve_scheduler/get", "entry_id": entry.entry_id})
     result = (await client.receive_json())["result"]
-    assert result["schedule"]["activations"] == schedule["activations"]
+    assert result["schedule"]["activations"] == [
+        {"profile": a["profile"], "conditions": [a["condition"]]} for a in schedule["activations"]
+    ]
     assert result["schedule"]["profiles"]["day_off"]["apply_offset"] is False
     assert result["schedule"]["profiles"]["day_off"]["apply_target"] is False
     assert result["state"]["profile_id"] == "day_off"
@@ -334,65 +323,14 @@ async def test_invalid_native_condition_returns_actionable_error(entry: Any, cli
     assert result["ok"] is False
     error = result["errors"][0]
     assert error["code"] == "invalid_condition"
-    assert error["path"] == "activations.0.condition"
+    assert error["path"] == "activations.0.conditions"
     assert error["params"]["detail"]
 
 
-async def test_calendar_uses_native_conditions_and_unsaved_plan_deletion(
-    hass: HomeAssistant, entry: Any, client: Any
-) -> None:
-    runtime = entry.runtime_data
-    schedule = runtime.schedule_dict()
-    schedule["activations"] = [
-        {
-            "type": "condition",
-            "profile": "day_off",
-            "condition": {
-                "condition": "and",
-                "conditions": [
-                    {
-                        "condition": "numeric_state",
-                        "entity_id": "sensor.calendar_value",
-                        "above": 4,
-                        "below": 6,
-                    },
-                    {
-                        "condition": "curve_scheduler_weekday",
-                        "days": ["mon", "tue", "wed", "thu", "fri"],
-                    },
-                ],
-            },
-        }
-    ]
-    hass.states.async_set("sensor.calendar_value", "5")
+@pytest.mark.parametrize("command", ["calendar", "holidays"])
+async def test_removed_calendar_commands(entry: Any, client: Any, command: str) -> None:
     await client.send_json_auto_id(
-        {
-            "type": "curve_scheduler/calendar",
-            "entry_id": entry.entry_id,
-            "start": "2026-11-27",
-            "end": "2026-11-28",
-            "schedule": schedule,
-        }
+        {"type": f"curve_scheduler/{command}", "entry_id": entry.entry_id}
     )
-    result = (await client.receive_json())["result"]
-    assert result["ok"]
-    assert result["days"] == [
-        {"date": "2026-11-27", "profile_id": "day_off", "reason": "condition"},
-        {"date": "2026-11-28", "profile_id": "workday", "reason": "fallback"},
-    ]
-    schedule["activations"] = []
-    schedule["exceptions"] = []
-    schedule["fallback_profile"] = "day_off"
-    del schedule["profiles"]["workday"]
-    await client.send_json_auto_id(
-        {
-            "type": "curve_scheduler/calendar",
-            "entry_id": entry.entry_id,
-            "start": "2026-11-27",
-            "end": "2026-11-27",
-            "schedule": schedule,
-        }
-    )
-    result = (await client.receive_json())["result"]
-    assert result["days"][0]["profile_id"] == "day_off"
-    assert "workday" in runtime.data["profiles"]  # Preview did not mutate saved plans.
+    reply = await client.receive_json()
+    assert reply["error"]["code"] == "unknown_command"

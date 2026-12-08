@@ -28,7 +28,6 @@ DEFAULT_THRESHOLD: Final = 0.0
 INTERPOLATION_MODES: Final = ["step", "linear", "smooth", "curve"]
 
 TARGET_DOMAINS: Final = ["number", "input_number", "climate", "water_heater", "light"]
-HOLIDAY_DOMAINS: Final = ["binary_sensor", "calendar"]
 
 # Data model limits (mirrored in frontend/src/model.ts)
 MIN_POINTS: Final = 1
@@ -44,7 +43,6 @@ WEEKDAYS: Final = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 # Reasons why a profile is active
 REASON_WEEKDAY: Final = "weekday"
-REASON_HOLIDAY: Final = "holiday"
 REASON_EXCEPTION: Final = "exception"
 REASON_OVERRIDE: Final = "override"
 

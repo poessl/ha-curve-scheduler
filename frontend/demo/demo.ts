@@ -3,7 +3,7 @@ import "../src/curve-scheduler-card";
 import type { CurveSchedulerPanel } from "../src/panel";
 import "../src/panel";
 import { Interpolator, buildTimeline, formatTime, roundToStep, type Point } from "../src/interpolation";
-import { addDays, clone, profilePoints, resolveDay, validateSchedule, type InstanceConfig, type InstanceData, type Schedule } from "../src/model";
+import { addDays, clone, profilePoints, weekdayOf, validateSchedule, type InstanceConfig, type InstanceData, type Schedule } from "../src/model";
 import type { HomeAssistant } from "../src/api";
 
 customElements.define("ha-card", class extends HTMLElement { connectedCallback() { this.style.cssText = "display:block;background:var(--card-background-color);border-radius:12px;box-shadow:0 1px 3px rgba(0,0,0,.2);color:var(--primary-text-color)"; } });
@@ -20,7 +20,6 @@ const english = params.get("lang") === "en";
 document.documentElement.lang = english ? "en" : "de";
 const text = (en: string, de: string) => english ? en : de;
 const NOW = "2026-11-26T14:24:00+01:00";
-const holidays = new Set(["2026-12-25", "2026-12-26"]);
 const schedule: Schedule = {
   profiles: {
     workday: { name: text("Workday", "Werktag"), color: "#e67e22", points: [{ t: "00:00", v: 36 }, { t: "06:00", v: 58 }, { t: "11:00", v: 43 }, { t: "17:00", v: 62 }, { t: "22:00", v: 46 }] },
@@ -30,9 +29,8 @@ const schedule: Schedule = {
   week: { mon: "workday", tue: "workday", wed: "workday", thu: "workday", fri: "workday", sat: "day_off", sun: "day_off" },
   holiday_profile: "day_off",
   activations: [
-    { type: "holiday", source: "calendar.public_holidays", profile: "day_off" },
-    { type: "weekday", days: ["mon", "tue", "wed", "thu", "fri"], profile: "workday" },
-    { type: "weekday", days: ["sat", "sun"], profile: "day_off" },
+    { conditions: [{ condition: "curve_scheduler.weekday", options: { days: ["mon", "tue", "wed", "thu", "fri"] } }], profile: "workday" },
+    { conditions: [{ condition: "curve_scheduler.weekday", options: { days: ["sat", "sun"] } }], profile: "day_off" },
   ],
   exceptions: [
     { id: "past", from: "2026-10-12", to: "2026-10-16", profile: "vacation", note: text("Autumn break", "Herbstferien") },
@@ -41,7 +39,7 @@ const schedule: Schedule = {
   ],
   auto_cleanup: false,
 };
-const config: InstanceConfig = { watch_target: true, target: "number.circulation_setpoint", interval: 5, output_tick: 1, output_tick_unit: "minutes", interpolation: "curve", min: 20, max: 70, step: 0.5, unit: "°C", holiday_source: null, threshold: 0 };
+const config: InstanceConfig = { watch_target: true, target: "number.circulation_setpoint", interval: 5, output_tick: 1, output_tick_unit: "minutes", interpolation: "curve", min: 20, max: 70, step: 0.5, unit: "°C", threshold: 0 };
 interface DemoInstance { title: string; config: InstanceConfig; schedule: Schedule; revision: number; offset?: number; enabled: boolean; override: { profile: string; until: string | null } | null; }
 const instances: Record<string, DemoInstance> = {
   demo: { title: text("Circulation", "Zirkulation"), config, schedule, revision: 7, offset: params.get("theme") === "dark" ? -3 : 5, enabled: true, override: null },
@@ -61,7 +59,11 @@ function snapshot(id: string): InstanceData {
   const item = instances[id];
   const today = NOW.slice(0, 10);
   const days = [-2, -1, 0, 1, 2].map(offset => addDays(today, offset));
-  const resolved = days.map(day => item.override ? { profileId: item.override.profile, reason: "override" as const } : resolveDay(item.schedule, day, d => holidays.has(d)));
+  const resolved = days.map(day => item.override ? { profileId: item.override.profile, reason: "override" as const } : {
+    profileId: item.schedule.exceptions.find(exception => exception.from <= day && day <= exception.to)?.profile
+      ?? item.schedule.week[weekdayOf(day)],
+    reason: "weekday" as const,
+  });
   const axis = item.config.axis;
   const numeric = axis && axis.source !== "time_of_day";
   const x = numeric ? axis.source === "sensor" ? 10 : axis.source === "day_of_week" ? 4.6 : 11.83 : 864;
@@ -90,7 +92,6 @@ const hass: HomeAssistant = {
     let result: unknown;
     switch (message.type) {
       case "curve_scheduler/list": result = Object.entries(instances).map(([entry_id, entry]) => ({ entry_id, title: entry.title, config: entry.config })); break;
-      case "curve_scheduler/holidays": result = { configured: true, holidays: [...holidays] }; break;
       case "curve_scheduler/clone": {
         const newId = `copy_${Object.keys(instances).length}`;
         instances[newId] = { ...clone(item), title: String(message.name), enabled: false, override: null, revision: 1 };
