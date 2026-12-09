@@ -2,6 +2,15 @@
 
 <!-- Generated with git-cliff. Run scripts/changelog to update. -->
 
+## v0.3.0
+
+### Features
+
+- Use native Home Assistant conditions for curve activations
+- Improve point tables and anchoring controls
+- Add a custom plan color picker
+- Reset offsets at selected curve points
+
 ## v0.2.6
 
 ### Fixes
