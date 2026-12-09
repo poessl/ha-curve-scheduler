@@ -867,6 +867,9 @@ export class CurveSchedulerEditor extends LitElement {
   }
 
   private renderProfileSettings(profile: Profile) {
+    const isPreset = PROFILE_COLORS.includes(profile.color.toLowerCase());
+    const rgb = Number.parseInt(profile.color.slice(1), 16);
+    const brightness = 0.299 * (rgb >> 16) + 0.587 * ((rgb >> 8) & 255) + 0.114 * (rgb & 255);
     return html`<div class="profile-settings">
       <label class="field grow">
         ${this.t("profiles.name")}
@@ -879,6 +882,7 @@ export class CurveSchedulerEditor extends LitElement {
       </label>
       <div class="field">
         <span class="muted">${this.t("profiles.color")}</span>
+        <div class="color-choices">
         <div class="colors" role="radiogroup" aria-label=${this.t("profiles.color")}>
           ${PROFILE_COLORS.map(
             (color) =>
@@ -891,6 +895,13 @@ export class CurveSchedulerEditor extends LitElement {
                 @click=${() => this.recolorProfile(color)}
               ></button>`,
           )}
+        </div>
+        <label class="color custom-color" title=${this.t("profiles.custom_color")}
+          style=${isPreset ? nothing : `background-color: ${profile.color}; color: ${brightness > 145 ? "#111" : "#fff"}`}>
+          <ha-icon icon="mdi:palette-outline" aria-hidden="true"></ha-icon>
+          <input type="color" .value=${profile.color} aria-label=${this.t("profiles.custom_color")}
+            @change=${(event: Event) => this.recolorProfile((event.target as HTMLInputElement).value)} />
+        </label>
         </div>
       </div>
       <div class="row">
@@ -1486,6 +1497,12 @@ export class CurveSchedulerEditor extends LitElement {
       .profile-settings .field.grow {
         min-width: 160px;
       }
+      .color-choices {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
       .colors {
         display: flex;
         flex-wrap: wrap;
@@ -1498,6 +1515,27 @@ export class CurveSchedulerEditor extends LitElement {
         padding: 0;
         border-radius: 50%;
         border: 3px solid transparent;
+      }
+      .custom-color {
+        box-sizing: border-box;
+        position: relative;
+        display: grid;
+        place-items: center;
+        border: 1px solid var(--divider-color);
+        color: var(--primary-text-color);
+      }
+      .custom-color:focus-within {
+        outline: 2px solid var(--primary-color);
+        outline-offset: 2px;
+      }
+      .custom-color input {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        padding: 0;
+        opacity: 0;
+        cursor: pointer;
       }
       .color.active {
         border-color: var(--primary-text-color);
