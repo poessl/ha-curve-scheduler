@@ -1,6 +1,8 @@
 """Manual target adjustment acceptance tests."""
 
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant
+from pytest_homeassistant.common import async_fire_time_changed
 
 from .conftest import make_entry, setup_entry
 
@@ -162,3 +164,85 @@ async def test_concurrent_ticks_do_not_recapture_offset(hass: HomeAssistant, tar
     await hass.async_block_till_done()
     assert runtime.offset == 3
     assert float(hass.states.get(target).state) == 48
+
+
+async def test_offset_resets_once_when_crossing_a_daily_point(
+    hass: HomeAssistant, berlin: None, target: str, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-12-10 20:25:00+01:00")
+    entry = await setup_entry(hass, make_entry(watch_target=True))
+    runtime = entry.runtime_data
+    schedule = runtime.schedule_dict()
+    for profile in schedule["profiles"].values():
+        profile["points"] = [
+            {"t": "00:00", "v": 45},
+            {"t": "20:30", "v": 45, "reset_offset": True},
+        ]
+    await runtime.async_save_schedule(schedule, runtime.revision)
+
+    hass.states.async_set(target, "48", hass.states.get(target).attributes)
+    await hass.async_block_till_done()
+    assert runtime.offset == 3
+    freezer.move_to("2026-12-10 20:29:59+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert runtime.offset == 3
+
+    freezer.move_to("2026-12-10 20:30:00+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert runtime.offset == 0
+    assert float(hass.states.get(target).state) == 45
+
+    await hass.async_block_till_done()
+    hass.states.async_set(target, "47", hass.states.get(target).attributes)
+    await hass.async_block_till_done()
+    freezer.move_to("2026-12-10 20:35:00+01:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert runtime.offset == 2
+
+
+async def test_offset_resets_when_sensor_crosses_a_point(hass: HomeAssistant) -> None:
+    from .test_axis import numeric_entry
+
+    entry = await numeric_entry(hass)
+    runtime = entry.runtime_data
+    schedule = runtime.schedule_dict()
+    for profile in schedule["profiles"].values():
+        profile["curve"].insert(1, {"x": 20, "v": 45, "reset_offset": True})
+    await runtime.async_save_schedule(schedule, runtime.revision)
+
+    runtime.data["offset"] = 3
+    for value, expected in [(15, 3), (25, 0)]:
+        hass.states.async_set("sensor.outdoor_temperature", str(value))
+        await hass.async_block_till_done()
+        assert runtime.offset == expected
+
+    runtime.data["offset"] = -2
+    hass.states.async_set("sensor.outdoor_temperature", "20")
+    await hass.async_block_till_done()
+    assert runtime.offset == 0
+
+
+async def test_offset_resets_across_a_wrapping_sensor_boundary(hass: HomeAssistant) -> None:
+    from .test_axis import SENSOR_OPTIONS
+
+    options = {**SENSOR_OPTIONS, "x_min": 0, "x_max": 100, "x_wrap": True}
+    hass.states.async_set("sensor.outdoor_temperature", "10")
+    entry = await setup_entry(hass, make_entry("", **options))
+    runtime = entry.runtime_data
+    schedule = runtime.schedule_dict()
+    for profile in schedule["profiles"].values():
+        profile["curve"] = [
+            {"x": 0, "v": 45, "reset_offset": True},
+            {"x": 50, "v": 45},
+        ]
+    await runtime.async_save_schedule(schedule, runtime.revision)
+
+    hass.states.async_set("sensor.outdoor_temperature", "99")
+    await hass.async_block_till_done()
+    runtime.data["offset"] = 3
+    hass.states.async_set("sensor.outdoor_temperature", "101")
+    await hass.async_block_till_done()
+    assert runtime.offset == 0

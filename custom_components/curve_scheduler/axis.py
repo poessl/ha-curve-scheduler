@@ -33,7 +33,9 @@ def axis_config(options: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def input_value(hass: HomeAssistant, at: datetime, axis: dict[str, Any]) -> float | None:
+def input_value(
+    hass: HomeAssistant, at: datetime, axis: dict[str, Any], *, normalize: bool = True
+) -> float | None:
     """Read an input; invalid sensor states never produce an output."""
     if axis["source"] == "month_of_year":
         days = calendar.monthrange(at.year, at.month)[1]
@@ -51,6 +53,8 @@ def input_value(hass: HomeAssistant, at: datetime, axis: dict[str, Any]) -> floa
             return None
     if not math.isfinite(value):
         return None
+    if not normalize:
+        return float(value)
     minimum, maximum = axis["min"], axis["max"]
     if axis["wrap"]:
         return float(minimum + (value - minimum) % (maximum - minimum))

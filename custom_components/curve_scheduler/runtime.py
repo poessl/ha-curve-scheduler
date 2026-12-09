@@ -135,6 +135,7 @@ class CurveSchedulerRuntime:
         self._conditions: dict[int, ConditionChecker] = {}
         self._active_profile: DayProfile | None = None
         self.current: ComputedValue | None = None
+        self._previous_update: tuple[datetime, str, float] | None = None
         self.last_written: float | None = None
         self._write_contexts: deque[str] = deque(maxlen=64)
         self._listeners: list[Callable[[], None]] = []
@@ -823,12 +824,93 @@ class CurveSchedulerRuntime:
         self._log_anchor_sources()
         if self._stopped:
             return
-        computed = self._compute(dt_util.now())
+        now = dt_util.now()
+        computed = self._compute(now)
+        previous = self._previous_update
+        axis = self.axis
+        coordinate = (
+            input_value(self.hass, now, axis, normalize=False)
+            if axis["source"] == "sensor" and axis["wrap"]
+            else computed.input_x
+        )
+        self._previous_update = (
+            (now, computed.profile_id, coordinate)
+            if self.enabled and computed.value is not None and coordinate is not None
+            else None
+        )
+        if (
+            previous is not None
+            and self._previous_update is not None
+            and self.offset
+            and self._crossed_offset_reset(previous, self._previous_update)
+        ):
+            self.data["offset"] = 0.0
+            await self._async_persist()
+            if self._stopped:
+                return
+            computed = self.current or computed
+            force = True
         self._report_anchor_errors(computed.errors or [])
         adjusted = self.adjusted_value(computed.value)
         if adjusted is not None:
             await self._async_write(adjusted, force)
         self._notify()
+
+    def _offset_reset_coordinates(self, profile_id: str, collection: str) -> list[float]:
+        points = self.data["profiles"][profile_id][collection]
+        if not any(point.get("reset_offset") is True for point in points):
+            return []
+        try:
+            resolved = self.resolved_profile(profile_id, sort_result=False)
+        except ScheduleValidationError:
+            return []
+        return [
+            x
+            for point, (x, _) in zip(points, resolved, strict=True)
+            if point.get("reset_offset") is True
+        ]
+
+    def _crossed_offset_reset(
+        self, previous: tuple[datetime, str, float], current: tuple[datetime, str, float]
+    ) -> bool:
+        before, previous_profile, start = previous
+        now, profile, end = current
+        axis = self.axis
+        source = axis["source"]
+        if source == "time_of_day":
+            day = before.date()
+            while day <= now.date():
+                profile_id = (
+                    profile if day == now.date() else self.day_profile(day, before).profile_id
+                )
+                if any(
+                    before.timestamp() < local_datetime(day, x).timestamp() <= now.timestamp()
+                    for x in self._offset_reset_coordinates(profile_id, "points")
+                ):
+                    return True
+                day += timedelta(days=1)
+            return False
+
+        resets = self._offset_reset_coordinates(profile, "curve")
+        width = axis["max"] - axis["min"]
+        if profile != previous_profile:
+            if source == "sensor" and axis["wrap"]:
+                end = axis["min"] + (end - axis["min"]) % width
+            return end in resets
+        if source == "sensor":
+            if not axis["wrap"]:
+                return any(start < x <= end or end <= x < start for x in resets)
+            direction = 1 if end >= start else -1
+            distance = abs(end - start)
+            return any(((x - start) * direction % width or width) <= distance for x in resets)
+
+        # Calendar inputs advance through the end of their cycle into the next.
+        if source == "day_of_week":
+            cycles = ((now.date() - before.date()).days + before.weekday()) // 7
+        else:
+            cycles = now.year - before.year
+        end += cycles * width
+        return any(start < x <= end or start < x + width <= end for x in resets)
 
     def _log_anchor_sources(self) -> None:
         """Warn once per malformed value while retaining fallback geometry."""

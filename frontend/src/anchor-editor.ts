@@ -1,11 +1,14 @@
 /** Anchor roles shared by the daily and weekly point editors. */
 import { html, nothing } from "lit";
-import type { AnchorMetadata } from "./model";
+import type { AnchorMetadata, PointMetadata } from "./model";
 import type { HomeAssistant } from "./api";
 
-export function anchorControls<T extends AnchorMetadata>(
+export type PointTab = "anchoring" | "offset";
+
+export function pointControls<T extends PointMetadata>(
   points: T[], selected: number | null, hass: HomeAssistant, language: string,
   update: (points: T[]) => void,
+  tab: PointTab, selectTab: (tab: PointTab) => void, anchoring = true,
 ) {
   if (selected === null || !points[selected]) return nothing;
   const de = language.startsWith("de");
@@ -18,13 +21,21 @@ export function anchorControls<T extends AnchorMetadata>(
     update(next);
   };
   const role = point.anchor ? "anchor" : point.partner_of ? "partner" : "fixed";
+  const activeTab = anchoring ? tab : "offset";
+  const tabs: PointTab[] = anchoring ? ["anchoring", "offset"] : ["offset"];
   return html`<section class="anchor-controls">
     <div class="point-tabs" role="tablist" aria-label=${text("Point settings", "Punkteinstellungen")}>
-      <button type="button" role="tab" id="anchoring-tab" aria-selected="true" aria-controls="anchoring-panel">
-        ${text("Anchoring", "Verankerung")}
-      </button>
+      ${tabs.map(id => html`<button type="button" role="tab" id="${id}-tab"
+        aria-selected=${activeTab === id} aria-controls="${id}-panel" @click=${() => selectTab(id)}>
+        ${id === "anchoring" ? text("Anchoring", "Verankerung") : text("Offset", "Versatz")}
+      </button>`)}
     </div>
-    <div class="anchor-fields" id="anchoring-panel" role="tabpanel" aria-labelledby="anchoring-tab">
+    ${activeTab === "offset" ? html`<div class="anchor-fields" id="offset-panel" role="tabpanel" aria-labelledby="offset-tab">
+      <label class="check"><input type="checkbox" .checked=${point.reset_offset === true}
+        @change=${(e: Event) => change(p => { p.reset_offset = (e.target as HTMLInputElement).checked; })}>
+        ${text("Reset offset when reaching this point", "Versatz beim Erreichen dieses Punkts zurücksetzen")}
+      </label>
+    </div>` : html`<div class="anchor-fields" id="anchoring-panel" role="tabpanel" aria-labelledby="anchoring-tab">
     <label class="field">${text("Role", "Rolle")} <select aria-label=${text("Point role", "Punktrolle")} .value=${role}
       @change=${(e: Event) => change((p, next) => {
         const value = (e.target as HTMLSelectElement).value;
@@ -50,7 +61,7 @@ export function anchorControls<T extends AnchorMetadata>(
         "Partners move with this anchor and become fixed if you remove it.",
         "Partner bewegen sich mit diesem Anker und werden beim Entfernen des Ankers zu festen Punkten.",
       )}</p>` : nothing}
-    </div>
+    </div>`}
   </section>`;
 }
 

@@ -268,8 +268,18 @@ def validate_schedule(
             issues.extend(
                 ValidationIssue(i.code, f"{path}.{i.path}", i.params) for i in curve_issues
             )
-        issues.extend(validate_anchors(profile.get("points"), f"{path}.points"))
-        issues.extend(validate_anchors(profile.get("curve"), f"{path}.curve"))
+        for collection in ("points", "curve"):
+            points = profile.get(collection)
+            point_path = f"{path}.{collection}"
+            issues.extend(validate_anchors(points, point_path))
+            if isinstance(points, list):
+                for index, point in enumerate(points):
+                    if (
+                        isinstance(point, Mapping)
+                        and "reset_offset" in point
+                        and not isinstance(point["reset_offset"], bool)
+                    ):
+                        _issue(issues, "invalid_format", f"{point_path}.{index}.reset_offset")
         if (
             axis
             and axis["source"] in ("month_of_year", "sensor")

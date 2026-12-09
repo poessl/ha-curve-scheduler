@@ -578,3 +578,29 @@ it("assigns anchors and partners and restores relationships with undo", async ()
   await settle();
   expect(points()[1].partner_of).toBe(id);
 });
+
+it("edits the offset reset setting for the selected point", async () => {
+  editor.language = "en";
+  expect(editor.shadowRoot!.querySelector("#offset-tab")).toBeNull();
+  editor._selected = 0;
+  await settle();
+  const tab = editor.shadowRoot!.querySelector<HTMLButtonElement>("#offset-tab")!;
+  expect(tab.textContent?.trim()).toBe("Offset");
+  tab.click();
+  await settle();
+
+  const toggle = () => editor.shadowRoot!.querySelector<HTMLInputElement>("#offset-panel input")!;
+  expect(toggle().checked).toBe(false);
+  toggle().click();
+  await settle();
+  expect(points()[0].reset_offset).toBe(true);
+  editor._selected = 1;
+  await settle();
+  expect(toggle().checked).toBe(false);
+  editor._selected = 0;
+  await settle();
+  expect(toggle().checked).toBe(true);
+  toggle().click();
+  await settle();
+  expect(points()[0].reset_offset).toBe(false);
+});

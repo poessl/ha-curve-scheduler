@@ -6,7 +6,7 @@
  */
 
 import { LitElement, css, html, nothing, type PropertyValues, type TemplateResult } from "lit";
-import { anchorControls, detachDeletedAnchors } from "./anchor-editor";
+import { pointControls, detachDeletedAnchors, type PointTab } from "./anchor-editor";
 import { repeat } from "lit/directives/repeat.js";
 import { saveSchedule, type HomeAssistant } from "./api";
 import { adaptDateConditions } from "./date-condition-layout";
@@ -68,6 +68,7 @@ export class CurveSchedulerEditor extends LitElement {
     _tab: { state: true },
     _profileId: { state: true },
     _selected: { state: true },
+    _pointTab: { state: true },
     _snap: { state: true },
     _issues: { state: true },
     _message: { state: true },
@@ -89,6 +90,7 @@ export class CurveSchedulerEditor extends LitElement {
   declare _redo: Schedule[];
   declare _tab: Tab;
   declare _profileId: string;
+  declare _pointTab: PointTab;
   declare _selected: number | null;
   declare _snap: number;
   declare _issues: ValidationIssue[];
@@ -109,6 +111,7 @@ export class CurveSchedulerEditor extends LitElement {
     this._undo = [];
     this._redo = [];
     this._tab = "profiles";
+    this._pointTab = "anchoring";
     this._profileId = "";
     this._selected = null;
     this._snap = 15;
@@ -949,7 +952,8 @@ export class CurveSchedulerEditor extends LitElement {
           ${this.t("point.delete")}
         </button>
       </div>
-      ${anchorControls(profile.points, index, this.hass, this.language, points => this.setPoints(points, this._selected))}
+      ${pointControls(profile.points, index, this.hass, this.language,
+        points => this.setPoints(points, index), this._pointTab, tab => { this._pointTab = tab; })}
     </div>`;
   }
 

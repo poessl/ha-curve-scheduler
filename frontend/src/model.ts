@@ -32,7 +32,11 @@ export interface AnchorMetadata {
   partner_of?: string;
 }
 
-export interface SchedulePoint extends AnchorMetadata {
+export interface PointMetadata extends AnchorMetadata {
+  reset_offset?: boolean;
+}
+
+export interface SchedulePoint extends PointMetadata {
   t: string;
   v: number;
 }
@@ -62,7 +66,7 @@ export interface ScheduleException {
   note?: string;
 }
 
-export interface NumericPoint extends AnchorMetadata { x: number; v: number; }
+export interface NumericPoint extends PointMetadata { x: number; v: number; }
 export interface AxisConfig { source: "time_of_day" | "day_of_week" | "month_of_year" | "sensor"; input_entity: string | null; min: number; max: number; step: number; wrap: boolean; }
 
 export interface Schedule {

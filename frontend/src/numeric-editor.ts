@@ -5,7 +5,7 @@ import { roundToStep } from "./interpolation";
 import { formatNumber } from "./format";
 import { clone, type InstanceData, type NumericPoint } from "./model";
 import "./curve";
-import { anchorControls, detachDeletedAnchors } from "./anchor-editor";
+import { pointControls, detachDeletedAnchors, type PointTab } from "./anchor-editor";
 import { translator } from "./i18n";
 import { sharedStyles } from "./styles";
 
@@ -15,7 +15,7 @@ const labels = {
 };
 
 export class NumericEditor extends LitElement {
-  static properties = { showLegend: { type: Boolean }, graphOnly: { attribute: false }, offset: { attribute: false }, embedded: { type: Boolean }, selected: { state: true }, hass: { attribute: false }, data: { attribute: false }, editable: { type: Boolean }, language: {}, points: { state: true }, editing: { state: true }, message: { state: true }, saving: { state: true } };
+  static properties = { showLegend: { type: Boolean }, graphOnly: { attribute: false }, offset: { attribute: false }, embedded: { type: Boolean }, selected: { state: true }, pointTab: { state: true }, hass: { attribute: false }, data: { attribute: false }, editable: { type: Boolean }, language: {}, points: { state: true }, editing: { state: true }, message: { state: true }, saving: { state: true } };
   declare graphOnly: boolean;
   declare showLegend: boolean;
   declare offset: number;
@@ -28,11 +28,12 @@ export class NumericEditor extends LitElement {
   declare editing: boolean;
   declare message: string;
   declare saving: boolean;
+  private declare pointTab: PointTab;
   private selected: number | null = null;
   private revision = 0;
   private base = "";
   constructor() {
-    super(); this.graphOnly = false; this.offset = 0; this.embedded = false; this.editable = false; this.language = "en"; this.points = []; this.editing = false; this.message = ""; this.saving = false;
+    super(); this.pointTab = "anchoring"; this.graphOnly = false; this.offset = 0; this.embedded = false; this.editable = false; this.language = "en"; this.points = []; this.editing = false; this.message = ""; this.saving = false;
   }
   private beforeUnload = (event: BeforeUnloadEvent) => {
     if (this.dirty) { event.preventDefault(); event.returnValue = ""; }
@@ -141,7 +142,9 @@ export class NumericEditor extends LitElement {
       ></curve-scheduler-curve>
       ${this.editable && !this.embedded ? html`<button @click=${() => { if (!this.editing || !this.dirty || window.confirm(this.text.discard)) { if (this.editing) this.reset(); this.editing = !this.editing; } }}>${this.text.edit}</button>` : nothing}
       ${this.editable && this.editing ? html`
-        ${axis.source === "day_of_week" ? anchorControls(this.points, this.selected, this.hass, this.language, points => { this.points = points; }) : nothing}
+        ${pointControls(this.points, this.selected, this.hass, this.language,
+          points => { this.points = points; }, this.pointTab, tab => { this.pointTab = tab; },
+          axis.source === "day_of_week")}
         <table class="points">
           <caption class="muted">${t("point.table")}</caption>
           <thead><tr>
