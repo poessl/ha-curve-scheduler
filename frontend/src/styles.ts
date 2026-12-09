@@ -84,6 +84,62 @@ export const sharedStyles = css`
     min-height: var(--zp-touch);
     cursor: pointer;
   }
+  table.points {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  table.points caption {
+    text-align: left;
+    padding-bottom: 4px;
+  }
+  table.points th {
+    text-align: left;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--secondary-text-color);
+    padding: 4px;
+  }
+  table.points td {
+    padding: 4px;
+    border-top: 1px solid var(--divider-color, rgba(127, 127, 127, 0.2));
+  }
+  table.points tr.selected td {
+    background: rgba(127, 127, 127, 0.1);
+  }
+  table.points th:last-child,
+  table.points td:last-child {
+    width: 1%;
+  }
+  table.points tbody tr {
+    cursor: pointer;
+  }
+  .point-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--divider-color);
+  }
+  .point-tabs button {
+    border: 0;
+    border-radius: 0;
+    border-bottom: 2px solid var(--primary-color);
+    color: var(--primary-color);
+    background: transparent;
+    font-weight: 500;
+  }
+  .anchor-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: var(--zp-gap);
+    padding-block: var(--zp-gap);
+    align-items: end;
+  }
+  .anchor-fields ha-entity-picker {
+    display: block;
+  }
+  .anchor-fields p {
+    grid-column: 1 / -1;
+    margin: 0;
+    font-size: 13px;
+  }
   .row {
     display: flex;
     flex-wrap: wrap;

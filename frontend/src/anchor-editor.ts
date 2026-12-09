@@ -18,8 +18,14 @@ export function anchorControls<T extends AnchorMetadata>(
     update(next);
   };
   const role = point.anchor ? "anchor" : point.partner_of ? "partner" : "fixed";
-  return html`<fieldset class="anchor-controls"><legend>${text("Point", "Punkt")} ${selected + 1} · ${text("Anchor assignment", "Ankerzuordnung")}</legend>
-    <label>${text("Role", "Rolle")} <select aria-label=${text("Point role", "Punktrolle")} .value=${role}
+  return html`<section class="anchor-controls">
+    <div class="point-tabs" role="tablist" aria-label=${text("Point settings", "Punkteinstellungen")}>
+      <button type="button" role="tab" id="anchoring-tab" aria-selected="true" aria-controls="anchoring-panel">
+        ${text("Anchoring", "Verankerung")}
+      </button>
+    </div>
+    <div class="anchor-fields" id="anchoring-panel" role="tabpanel" aria-labelledby="anchoring-tab">
+    <label class="field">${text("Role", "Rolle")} <select aria-label=${text("Point role", "Punktrolle")} .value=${role}
       @change=${(e: Event) => change((p, next) => {
         const value = (e.target as HTMLSelectElement).value;
         if (p.anchor) next.forEach(other => { if (other.partner_of === p.id) delete other.partner_of; });
@@ -30,18 +36,22 @@ export function anchorControls<T extends AnchorMetadata>(
       <option value="fixed">${text("Fixed", "Fest")}</option><option value="anchor">${text("Anchor", "Anker")}</option>
       <option value="partner" ?disabled=${!anchors.length}>${text("Partner", "Partner")}</option>
     </select></label>
-    ${point.anchor ? html`<label>${text("Datetime source", "Datum-/Zeitquelle")}
+    ${point.anchor ? html`<label class="field">${text("Datetime source", "Datum-/Zeitquelle")}
       <ha-entity-picker .hass=${hass} .includeDomains=${["input_datetime", "datetime", "sensor"]} .value=${point.anchor.entity_id}
         allow-custom-entity @value-changed=${(e: CustomEvent) => change(p => { p.anchor!.entity_id = e.detail.value ?? ""; })}></ha-entity-picker></label>
-      <label>${text("Movement", "Verschiebung")} <select aria-label=${text("Anchor movement", "Ankerverschiebung")} .value=${point.anchor.shift_mode ?? "shortest"}
+      <label class="field">${text("Movement", "Verschiebung")} <select aria-label=${text("Anchor movement", "Ankerverschiebung")} .value=${point.anchor.shift_mode ?? "shortest"}
         @change=${(e: Event) => change(p => { p.anchor!.shift_mode = (e.target as HTMLSelectElement).value as "shortest" | "direct"; })}>
         <option value="shortest">${text("Shortest around cycle", "Kürzester Weg im Zyklus")}</option>
         <option value="direct">${text("Direct difference", "Direkte Differenz")}</option></select></label>` : nothing}
-    ${point.partner_of ? html`<label>${text("Follow anchor", "Anker folgen")} <select aria-label=${text("Partner anchor", "Partneranker")} .value=${point.partner_of}
+    ${point.partner_of ? html`<label class="field">${text("Follow anchor", "Anker folgen")} <select aria-label=${text("Partner anchor", "Partneranker")} .value=${point.partner_of}
       @change=${(e: Event) => change(p => { p.partner_of = (e.target as HTMLSelectElement).value; })}>
       ${anchors.map(a => html`<option value=${a.id}>${text("Point", "Punkt")} ${a.index + 1}</option>`)}</select></label>` : nothing}
-    <p>${text("Edit saved coordinates here. Source changes move only the main graph. Removing an anchor detaches its partners.", "Hier werden gespeicherte Koordinaten bearbeitet. Quellenänderungen verschieben nur die Hauptgrafik. Beim Entfernen eines Ankers werden seine Partner gelöst.")}</p>
-  </fieldset>`;
+      ${point.anchor ? html`<p class="muted">${text(
+        "Partners move with this anchor and become fixed if you remove it.",
+        "Partner bewegen sich mit diesem Anker und werden beim Entfernen des Ankers zu festen Punkten.",
+      )}</p>` : nothing}
+    </div>
+  </section>`;
 }
 
 export function detachDeletedAnchors<T extends AnchorMetadata>(points: T[]): T[] {

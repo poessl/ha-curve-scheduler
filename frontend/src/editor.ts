@@ -938,6 +938,7 @@ export class CurveSchedulerEditor extends LitElement {
           ${this.t("point.delete")}
         </button>
       </div>
+      ${anchorControls(profile.points, index, this.hass, this.language, points => this.setPoints(points, this._selected))}
     </div>`;
   }
 
@@ -996,7 +997,7 @@ export class CurveSchedulerEditor extends LitElement {
           <tr>
             <th>${this.t("point.time")}</th>
             <th>${this.valueLabel()}${this.config.unit ? ` (${this.config.unit})` : ""}</th>
-            <th><span class="sr-only">${this.t("point.delete")}</span></th>
+            <th scope="col">${this.t("point.actions")}</th>
           </tr>
         </thead>
         <tbody>
@@ -1005,7 +1006,19 @@ export class CurveSchedulerEditor extends LitElement {
               html`<tr
                 class=${index === this._selected ? "selected" : ""}
                 data-index=${index}
-                @focusin=${() => (this._selected = index)}
+                tabindex="0"
+                @click=${(event: MouseEvent) => {
+                  if (event.target instanceof Element && event.target.closest("input, button")) return;
+                  this._selected = this._selected === index ? null : index;
+                }}
+                @keydown=${(event: KeyboardEvent) => {
+                  if (event.target !== event.currentTarget || !["Enter", " "].includes(event.key)) return;
+                  event.preventDefault();
+                  this._selected = this._selected === index ? null : index;
+                }}
+                @focusin=${(event: FocusEvent) => {
+                  if (event.target instanceof HTMLInputElement) this._selected = index;
+                }}
               >
                 <td>
                   <input
@@ -1104,7 +1117,6 @@ export class CurveSchedulerEditor extends LitElement {
         </label>
       </div>
       ${this.renderSelectedPoint(profile)}
-      ${anchorControls(profile.points, this._selected, this.hass, this.language, points => this.setPoints(points, this._selected))}
       ${this.renderPointTable(profile)}
       ${this.renderCopyCurve()}
     `;
@@ -1522,28 +1534,6 @@ export class CurveSchedulerEditor extends LitElement {
         width: 5.5em;
         text-align: center;
       }
-      table.points {
-        width: 100%;
-        border-collapse: collapse;
-      }
-      table.points caption {
-        text-align: left;
-        padding-bottom: 4px;
-      }
-      table.points th {
-        text-align: left;
-        font-size: 13px;
-        font-weight: 500;
-        color: var(--secondary-text-color);
-        padding: 4px;
-      }
-      table.points td {
-        padding: 4px;
-        border-top: 1px solid var(--divider-color, rgba(127, 127, 127, 0.2));
-      }
-      table.points tr.selected td {
-        background: rgba(127, 127, 127, 0.1);
-      }
       table.points input[type="time"] {
         width: 100%;
         min-width: 6.5em;
@@ -1552,10 +1542,6 @@ export class CurveSchedulerEditor extends LitElement {
         width: 100%;
         min-width: 4em;
         text-align: center;
-      }
-      table.points th:last-child,
-      table.points td:last-child {
-        width: var(--zp-touch);
       }
       .add-point {
         align-self: flex-start;

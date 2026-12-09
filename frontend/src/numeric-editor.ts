@@ -6,6 +6,7 @@ import { formatNumber } from "./format";
 import { clone, type InstanceData, type NumericPoint } from "./model";
 import "./curve";
 import { anchorControls, detachDeletedAnchors } from "./anchor-editor";
+import { translator } from "./i18n";
 import { sharedStyles } from "./styles";
 
 const labels = {
@@ -45,8 +46,7 @@ export class NumericEditor extends LitElement {
     if (event.key === "Escape") {
       this.selected = null;
     } else if (!typing && (event.key === "Delete" || event.key === "Backspace") && this.selected !== null) {
-      if (this.points.length > 1) this.points = detachDeletedAnchors(this.points.filter((_, i) => i !== this.selected));
-      this.selected = null;
+      this.deletePoint(this.selected);
       this.focus();
     } else if (!typing && event.code === "Space" && !event.repeat && !path.some(el => el instanceof Element && el.matches("button, a"))) {
       if (this.points.length < 48) this.add();
@@ -73,6 +73,12 @@ export class NumericEditor extends LitElement {
   }
   private changed(index: number, field: "x" | "v", value: number) {
     this.points = this.points.map((p, i) => i === index ? { ...p, [field]: value } : p);
+  }
+  private deletePoint(index: number) {
+    if (this.points.length <= 1) return;
+    this.points = detachDeletedAnchors(this.points.filter((_, i) => i !== index));
+    if (this.selected === index) this.selected = null;
+    else if (this.selected !== null && this.selected > index) this.selected--;
   }
   private get valid() {
     const axis = this.data.config.axis!;
@@ -109,6 +115,7 @@ export class NumericEditor extends LitElement {
     if (!this.data?.config.axis) return nothing;
     const { config, state } = this.data;
     const axis = config.axis!;
+    const t = translator(this.language);
     const live = !this.editable && !this.embedded ? state.resolved_profiles?.[state.profile_id] : undefined;
     const anchored = this.points.some(p => p.anchor || p.partner_of);
     return html`
@@ -135,11 +142,35 @@ export class NumericEditor extends LitElement {
       ${this.editable && !this.embedded ? html`<button @click=${() => { if (!this.editing || !this.dirty || window.confirm(this.text.discard)) { if (this.editing) this.reset(); this.editing = !this.editing; } }}>${this.text.edit}</button>` : nothing}
       ${this.editable && this.editing ? html`
         ${axis.source === "day_of_week" ? anchorControls(this.points, this.selected, this.hass, this.language, points => { this.points = points; }) : nothing}
-        ${this.points.map((p, i) => html`<div class="row" @focusin=${() => { this.selected = i; }}>
-          <label>${this.text.x}<input type="number" step=${axis.step} min=${axis.min} max=${axis.max} .value=${String(p.x)} ?disabled=${this.saving} @change=${(e: Event) => this.changed(i, "x", Number((e.target as HTMLInputElement).value))}></label>
-          <label>${this.text.y}<input type="number" step=${config.step} min=${config.min} max=${config.max} .value=${String(p.v)} ?disabled=${this.saving} @change=${(e: Event) => this.changed(i, "v", Number((e.target as HTMLInputElement).value))}></label>
-          <button aria-label=${`${this.text.remove} ${i + 1}`} ?disabled=${this.saving || this.points.length <= 1} @click=${() => { this.points = detachDeletedAnchors(this.points.filter((_, j) => i !== j)); }}>${this.text.remove}</button>
-        </div>`)}
+        <table class="points">
+          <caption class="muted">${t("point.table")}</caption>
+          <thead><tr>
+            <th scope="col">${this.text.x}</th>
+            <th scope="col">${this.text.y}${config.unit ? ` (${config.unit})` : ""}</th>
+            <th scope="col">${t("point.actions")}</th>
+          </tr></thead>
+          <tbody>
+            ${this.points.map((p, i) => html`<tr class=${i === this.selected ? "selected" : ""} tabindex="0"
+              @click=${(event: MouseEvent) => {
+                if (event.target instanceof Element && event.target.closest("input, button")) return;
+                this.selected = this.selected === i ? null : i;
+              }}
+              @keydown=${(event: KeyboardEvent) => {
+                if (event.target !== event.currentTarget || !["Enter", " "].includes(event.key)) return;
+                event.preventDefault();
+                this.selected = this.selected === i ? null : i;
+              }}>
+              <td><input aria-label=${this.text.x} type="number" step=${axis.step} min=${axis.min} max=${axis.max} .value=${String(p.x)} ?disabled=${this.saving}
+                @focus=${() => { this.selected = i; }} @change=${(e: Event) => this.changed(i, "x", Number((e.target as HTMLInputElement).value))}></td>
+              <td><input aria-label=${this.text.y} type="number" step=${config.step} min=${config.min} max=${config.max} .value=${String(p.v)} ?disabled=${this.saving}
+                @focus=${() => { this.selected = i; }} @change=${(e: Event) => this.changed(i, "v", Number((e.target as HTMLInputElement).value))}></td>
+              <td>
+                <button type="button" class="icon flat delete" aria-label=${`${this.text.remove} ${i + 1}`} title=${t("point.delete")}
+                  ?disabled=${this.saving || this.points.length <= 1} @click=${() => this.deletePoint(i)}>🗑</button>
+              </td>
+            </tr>`)}
+          </tbody>
+        </table>
         <button ?disabled=${this.saving || this.points.length >= 48} @click=${this.add}>${this.text.add}</button>
         ${!this.embedded ? html`<button ?disabled=${this.saving} @click=${this.reset}>${this.text.discard}</button>
         <button ?disabled=${this.saving || !this.dirty || !this.valid} @click=${this.save}>${this.text.save}</button>` : nothing}
@@ -150,7 +181,7 @@ export class NumericEditor extends LitElement {
   static styles = [sharedStyles, css` p { margin: 2px 0; }
     :host { display:block; }
     input { width:100%; box-sizing:border-box; }
-    .row { display:flex; justify-content:space-between; gap:8px; align-items:end; margin:8px 0; } label { min-width:0; }
+
   `];
 }
 customElements.define("curve-scheduler-numeric-editor", NumericEditor);
